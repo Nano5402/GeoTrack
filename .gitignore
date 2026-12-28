@@ -17,6 +17,11 @@ expo-env.d.ts
 *.p12
 *.key
 *.mobileprovision
+# Claves y archivos de Firebase / FCM (nunca al repositorio; en EAS viven como variable secreta GOOGLE_SERVICES_JSON)
+*-firebase-adminsdk-*.json
+*service-account*.json
+google-services.json
+GoogleService-Info.plist
 
 # Metro
 .metro-health-check*
@@ -32,6 +37,9 @@ yarn-error.*
 
 # local env files
 .env*.local
+.env.admin
+.env.admin.*
+!.env.admin.example
 
 # typescript
 *.tsbuildinfo
@@ -39,3 +47,7 @@ yarn-error.*
 # generated native folders
 /ios
 /android
+
+# Supabase CLI temp & internal handoff notes
+supabase/.temp/
+ANTIGRAVITY_HANDOFF.md
