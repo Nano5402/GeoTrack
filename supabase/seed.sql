@@ -1,0 +1,16 @@
+-- ============================================================================
+-- GeoTrack · Datos de ejemplo
+-- Ejecuta este archivo después de schema.sql.
+--
+-- La app ya no usa sedes ni geocercas: la ubicación se toma desde donde esté
+-- la persona en el momento de la foto. Este archivo solo crea cuentas/roles de
+-- ejemplo si quieres probar. Para cuentas reales usa `npm run setup:test-users`
+-- o crea los usuarios en Authentication > Users y ajusta su rol aquí.
+-- ============================================================================
+
+-- Ejemplo: convertir en supervisor a un usuario ya registrado.
+-- update public.profiles
+--    set role = 'supervisor'
+--  where email = 'andrea@tuempresa.com';
+--
+-- Los empleados se crean con role = 'employee' por defecto.
