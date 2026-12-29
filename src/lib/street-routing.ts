@@ -1,3 +1,5 @@
+import { Platform } from 'react-native';
+
 import { haversineMeters } from './geo';
 import type { LatLng, LocationPoint } from './types';
 
@@ -13,7 +15,12 @@ import type { LatLng, LocationPoint } from './types';
  *   solo consulten el último tramo nuevo.
  */
 
+const CUSTOM_OSRM_BASE = process.env.EXPO_PUBLIC_OSRM_BASE_URL?.trim()?.replace(
+  /\/+$/,
+  '',
+);
 const OSM_FOOT_ROUTE_BASE =
+  CUSTOM_OSRM_BASE ||
   'https://routing.openstreetmap.de/routed-foot/route/v1/foot';
 const OSRM_FALLBACK_BASE =
   'https://router.project-osrm.org/route/v1/driving';
@@ -22,6 +29,9 @@ const CHUNK_WAYPOINTS = 8;
 const MAX_WAYPOINTS_FOR_ROUTING = 72;
 const SIMPLIFY_TOLERANCE_M = 9;
 const REQUEST_TIMEOUT_MS = 4500;
+const MAX_CONCURRENT_REQUESTS = 3;
+const CIRCUIT_COOLDOWN_MS = 90_000;
+const MAX_LEG_CACHE_SIZE = 5000;
 /** Longitud máxima (m) de una espiga de calle lateral para recortarla en la esquina. */
 const MAX_SPUR_METERS = 85;
 
@@ -154,6 +164,65 @@ export type StreetMatchedRoute = {
 };
 
 const legCache = new Map<string, LegResult>();
+const inFlightChunks = new Map<string, Promise<LegResult[]>>();
+const providerCooldownUntil = new Map<string, number>();
+const providerFailures = new Map<string, number>();
+
+let activeRequests = 0;
+const requestQueue: (() => void)[] = [];
+
+async function withRoutingSlot<T>(fn: () => Promise<T>): Promise<T> {
+  if (activeRequests >= MAX_CONCURRENT_REQUESTS) {
+    await new Promise<void>((resolve) => {
+      requestQueue.push(resolve);
+    });
+  }
+  activeRequests += 1;
+  try {
+    return await fn();
+  } finally {
+    activeRequests -= 1;
+    const next = requestQueue.shift();
+    if (next) next();
+  }
+}
+
+function getCachedLeg(key: string): LegResult | undefined {
+  const hit = legCache.get(key);
+  if (!hit) return undefined;
+  // Refresca orden LRU
+  legCache.delete(key);
+  legCache.set(key, hit);
+  return hit;
+}
+
+function setCachedLeg(key: string, value: LegResult): void {
+  if (legCache.has(key)) {
+    legCache.delete(key);
+  } else if (legCache.size >= MAX_LEG_CACHE_SIZE) {
+    const oldest = legCache.keys().next().value;
+    if (oldest !== undefined) legCache.delete(oldest);
+  }
+  legCache.set(key, value);
+}
+
+function isProviderAvailable(baseUrl: string): boolean {
+  const until = providerCooldownUntil.get(baseUrl) ?? 0;
+  return Date.now() >= until;
+}
+
+function markProviderSuccess(baseUrl: string): void {
+  providerFailures.set(baseUrl, 0);
+  providerCooldownUntil.delete(baseUrl);
+}
+
+function markProviderFailure(baseUrl: string, status?: number): void {
+  const count = (providerFailures.get(baseUrl) ?? 0) + 1;
+  providerFailures.set(baseUrl, count);
+  if (status === 429 || status === 403 || (status && status >= 500) || count >= 3) {
+    providerCooldownUntil.set(baseUrl, Date.now() + CIRCUIT_COOLDOWN_MS);
+  }
+}
 
 function coordKey(point: LatLng): string {
   return `${point.latitude.toFixed(5)},${point.longitude.toFixed(5)}`;
@@ -254,18 +323,36 @@ type OsrmResponse = {
   }[];
 };
 
-async function fetchJsonWithTimeout(url: string, timeoutMs: number): Promise<OsrmResponse> {
+async function fetchJsonWithTimeout(
+  baseUrl: string,
+  url: string,
+  timeoutMs: number,
+): Promise<OsrmResponse> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const response = await fetch(url, {
-      headers: { Accept: 'application/json' },
-      signal: controller.signal,
-    });
+    const headers: Record<string, string> = { Accept: 'application/json' };
+    if (Platform.OS !== 'web') {
+      headers['User-Agent'] = 'GeoTrackMobile/1.2 (field-route-snap)';
+    }
+    const response = await withRoutingSlot(() =>
+      fetch(url, {
+        headers,
+        signal: controller.signal,
+      }),
+    );
     if (!response.ok) {
+      markProviderFailure(baseUrl, response.status);
       throw new Error(`HTTP ${response.status}`);
     }
-    return (await response.json()) as OsrmResponse;
+    const json = (await response.json()) as OsrmResponse;
+    markProviderSuccess(baseUrl);
+    return json;
+  } catch (error) {
+    if (!(error instanceof Error && error.message.startsWith('HTTP '))) {
+      markProviderFailure(baseUrl);
+    }
+    throw error;
   } finally {
     clearTimeout(timer);
   }
@@ -301,7 +388,7 @@ async function resolveChunkLegs(slice: LatLng[]): Promise<LegResult[]> {
   const cachedAll: LegResult[] = [];
   let allHit = true;
   for (let i = 0; i < slice.length - 1; i += 1) {
-    const hit = legCache.get(legKey(slice[i], slice[i + 1]));
+    const hit = getCachedLeg(legKey(slice[i], slice[i + 1]));
     if (!hit) {
       allHit = false;
       break;
@@ -310,92 +397,111 @@ async function resolveChunkLegs(slice: LatLng[]): Promise<LegResult[]> {
   }
   if (allHit) return cachedAll;
 
-  const coordsParam = slice
-    .map((p) => `${p.longitude.toFixed(6)},${p.latitude.toFixed(6)}`)
-    .join(';');
-  const query = '?overview=false&steps=true&geometries=geojson';
+  const chunkSignature = slice.map(coordKey).join(';');
+  const existingInFlight = inFlightChunks.get(chunkSignature);
+  if (existingInFlight) return existingInFlight;
 
-  let legs: OsrmLeg[] | null = null;
-  let maxDetourRatio = 2.35;
+  const promise = (async (): Promise<LegResult[]> => {
+    const coordsParam = slice
+      .map((p) => `${p.longitude.toFixed(6)},${p.latitude.toFixed(6)}`)
+      .join(';');
+    const query = '?overview=false&steps=true&geometries=geojson';
 
-  try {
-    const primary = await fetchJsonWithTimeout(
-      `${OSM_FOOT_ROUTE_BASE}/${coordsParam}${query}`,
-      REQUEST_TIMEOUT_MS,
-    );
-    if (primary.code === 'Ok' && primary.routes?.[0]?.legs?.length === slice.length - 1) {
-      legs = primary.routes[0].legs;
+    let legs: OsrmLeg[] | null = null;
+    let maxDetourRatio = 2.35;
+
+    if (isProviderAvailable(OSM_FOOT_ROUTE_BASE)) {
+      try {
+        const primary = await fetchJsonWithTimeout(
+          OSM_FOOT_ROUTE_BASE,
+          `${OSM_FOOT_ROUTE_BASE}/${coordsParam}${query}`,
+          REQUEST_TIMEOUT_MS,
+        );
+        if (
+          primary.code === 'Ok' &&
+          primary.routes?.[0]?.legs?.length === slice.length - 1
+        ) {
+          legs = primary.routes[0].legs;
+        }
+      } catch {
+        // Probamos el servidor secundario.
+      }
     }
-  } catch {
-    // Probamos el servidor secundario.
-  }
 
-  if (!legs) {
-    try {
-      const fallback = await fetchJsonWithTimeout(
-        `${OSRM_FALLBACK_BASE}/${coordsParam}${query}`,
-        REQUEST_TIMEOUT_MS,
-      );
+    if (!legs && isProviderAvailable(OSRM_FALLBACK_BASE)) {
+      try {
+        const fallback = await fetchJsonWithTimeout(
+          OSRM_FALLBACK_BASE,
+          `${OSRM_FALLBACK_BASE}/${coordsParam}${query}`,
+          REQUEST_TIMEOUT_MS,
+        );
+        if (
+          fallback.code === 'Ok' &&
+          fallback.routes?.[0]?.legs?.length === slice.length - 1
+        ) {
+          legs = fallback.routes[0].legs;
+          // En red vehicular con sentidos únicos exigimos menor desvío para no
+          // dibujar vueltas de manzana artificiales.
+          maxDetourRatio = 1.5;
+        }
+      } catch {
+        // Sin red o servidor ocupado: caemos a los segmentos limpios directos.
+      }
+    }
+
+    const results: LegResult[] = [];
+    for (let i = 0; i < slice.length - 1; i += 1) {
+      const a = slice[i];
+      const b = slice[i + 1];
+      const key = legKey(a, b);
+      const existing = getCachedLeg(key);
+      if (existing) {
+        results.push(existing);
+        continue;
+      }
+
+      const directMeters = haversineMeters(a, b);
+      const leg = legs?.[i];
+      const legMeters = Number(leg?.distance);
+
       if (
-        fallback.code === 'Ok' &&
-        fallback.routes?.[0]?.legs?.length === slice.length - 1
+        directMeters >= 16 &&
+        leg &&
+        Number.isFinite(legMeters) &&
+        legMeters > 0 &&
+        legMeters <= Math.max(directMeters * maxDetourRatio, directMeters + 125)
       ) {
-        legs = fallback.routes[0].legs;
-        // En red vehicular con sentidos únicos exigimos menor desvío para no
-        // dibujar vueltas de manzana artificiales.
-        maxDetourRatio = 1.5;
+        const points = extractLegPoints(leg, a, b);
+        const entry: LegResult = {
+          points,
+          distanceMeters: legMeters,
+          snapped: points.length >= 2,
+        };
+        setCachedLeg(key, entry);
+        results.push(entry);
+      } else {
+        const fallbackEntry: LegResult = {
+          points: [a, b],
+          distanceMeters: directMeters,
+          snapped: false,
+        };
+        if (legs) {
+          // Solo cacheamos el fallback directo si el servidor sí respondió (desvío descartado).
+          setCachedLeg(key, fallbackEntry);
+        }
+        results.push(fallbackEntry);
       }
-    } catch {
-      // Sin red o servidor ocupado: caemos a los segmentos limpios directos.
     }
+
+    return results;
+  })();
+
+  inFlightChunks.set(chunkSignature, promise);
+  try {
+    return await promise;
+  } finally {
+    inFlightChunks.delete(chunkSignature);
   }
-
-  const results: LegResult[] = [];
-  for (let i = 0; i < slice.length - 1; i += 1) {
-    const a = slice[i];
-    const b = slice[i + 1];
-    const key = legKey(a, b);
-    const existing = legCache.get(key);
-    if (existing) {
-      results.push(existing);
-      continue;
-    }
-
-    const directMeters = haversineMeters(a, b);
-    const leg = legs?.[i];
-    const legMeters = Number(leg?.distance);
-
-    if (
-      directMeters >= 16 &&
-      leg &&
-      Number.isFinite(legMeters) &&
-      legMeters > 0 &&
-      legMeters <= Math.max(directMeters * maxDetourRatio, directMeters + 125)
-    ) {
-      const points = extractLegPoints(leg, a, b);
-      const entry: LegResult = {
-        points,
-        distanceMeters: legMeters,
-        snapped: points.length >= 2,
-      };
-      if (legCache.size > 1500) legCache.clear();
-      legCache.set(key, entry);
-      results.push(entry);
-    } else {
-      const fallbackEntry: LegResult = {
-        points: [a, b],
-        distanceMeters: directMeters,
-        snapped: false,
-      };
-      if (legs) {
-        // Solo cacheamos el fallback directo si el servidor sí respondió (desvío descartado).
-        legCache.set(key, fallbackEntry);
-      }
-      results.push(fallbackEntry);
-    }
-  }
-
-  return results;
 }
 
 /**
