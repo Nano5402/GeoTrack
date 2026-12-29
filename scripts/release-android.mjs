@@ -48,7 +48,6 @@ try {
       '--non-interactive',
     ],
     {
-      env: { EAS_NO_VCS: '1' },
       shell: process.platform === 'win32',
       label: '2/3 · Compilando APK preview en EAS (puede tardar ~15 min)',
     },

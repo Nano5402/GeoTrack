@@ -1,0 +1,38 @@
+# Exclusiones estrictas para tarballs subidos a EAS Build
+node_modules/
+.expo/
+dist/
+web-build/
+expo-env.d.ts
+
+# Secretos locales y administración (jamás deben subir al builder)
+.env
+.env.*
+!.env.example
+!.env.admin.example
+*-firebase-adminsdk-*.json
+*service-account*.json
+google-services.json
+GoogleService-Info.plist
+
+# Llaves nativas y temporales
+.kotlin/
+*.orig.*
+*.jks
+*.p8
+*.p12
+*.key
+*.pem
+*.mobileprovision
+*.tsbuildinfo
+.metro-health-check*
+npm-debug.*
+yarn-debug.*
+yarn-error.*
+.DS_Store
+
+# Carpetas generadas y notas internas
+/ios
+/android
+supabase/.temp/
+ANTIGRAVITY_HANDOFF.md

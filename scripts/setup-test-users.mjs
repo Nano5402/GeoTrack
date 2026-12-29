@@ -60,7 +60,17 @@ Faltan credenciales de administración.
   process.exit(1);
 }
 
-const COMMON_PASSWORD = process.env.TEST_PASSWORD?.trim() || '';
+const COMMON_PASSWORD =
+  process.env.TEST_PASSWORD?.trim() ||
+  process.env.TEST_USER_PASSWORD?.trim() ||
+  '';
+
+function slugifyUsername(value) {
+  return value
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9._-]/g, '');
+}
 
 function parseUsers() {
   const raw = process.env.RONDA_USERS?.trim();
@@ -79,11 +89,17 @@ No se crean cuentas por defecto para evitar usuarios de más.
     if (!Array.isArray(parsed) || parsed.length === 0) throw new Error('lista vacía');
     return parsed.map((user) => {
       const rawEmail = String(user.email ?? '').trim().toLowerCase();
-      const rawUsername = String(user.username ?? '').trim().toLowerCase().replace(/^@+/, '');
+      const rawUsername = String(user.username ?? '')
+        .trim()
+        .normalize('NFC')
+        .toLowerCase()
+        .replace(/^@+/, '');
       const username = rawUsername || rawEmail.split('@')[0] || '';
-      const email = rawEmail.includes('@') ? rawEmail : `${username}@ronda.local`;
+      const slug = slugifyUsername(username);
+      const email = rawEmail.includes('@') ? rawEmail : `${slug}@ronda.local`;
       return {
         username,
+        slug,
         email,
         fullName: String(user.fullName ?? user.name ?? '').trim(),
         role: user.role === 'supervisor' ? 'supervisor' : 'employee',
@@ -98,8 +114,12 @@ No se crean cuentas por defecto para evitar usuarios de más.
 
 const USERS = parseUsers();
 for (const user of USERS) {
-  if (!user.email || !/^[a-z0-9][a-z0-9._-]{2,29}$/.test(user.username)) {
-    console.error(`Usuario no válido: ${JSON.stringify(user.username)} (minúsculas, números, punto, guion o guion bajo; 3 a 30 caracteres).`);
+  if (
+    !user.email ||
+    !/^[a-z0-9áéíóúüñ][a-z0-9áéíóúüñ._-]{2,29}$/.test(user.username) ||
+    !/^[a-z0-9][a-z0-9._-]{2,29}$/.test(user.slug)
+  ) {
+    console.error(`Usuario no válido: ${JSON.stringify(user.username)} (minúsculas, números, punto, guion, guion bajo o tilde/ñ; 3 a 30 caracteres).`);
     process.exit(1);
   }
   if (!user.password || user.password.length < 6) {
@@ -124,10 +144,8 @@ async function listAllAuthUsers() {
   return all;
 }
 
-async function ensureUser(user) {
-  const existing = (await listAllAuthUsers()).find(
-    (item) => item.email?.toLowerCase() === user.email,
-  );
+async function ensureUser(user, existingByEmail) {
+  const existing = existingByEmail.get(user.email);
 
   if (existing) {
     const { data, error } = await supabase.auth.admin.updateUserById(existing.id, {
@@ -146,15 +164,23 @@ async function ensureUser(user) {
     user_metadata: { full_name: user.fullName, username: user.username },
   });
   if (error) throw error;
+  if (data.user?.email) {
+    existingByEmail.set(data.user.email.toLowerCase(), data.user);
+  }
   return { user: data.user, created: true };
 }
 
 async function removeStorageFolder(userId) {
-  const { data: files } = await supabase.storage.from('checkin-photos').list(userId);
-  if (files && files.length > 0) {
+  for (let page = 0; page < 100; page += 1) {
+    const { data: files } = await supabase.storage
+      .from('checkin-photos')
+      .list(userId, { limit: 100, offset: 0 });
+    const valid = (files ?? []).filter((file) => file.id);
+    if (valid.length === 0) break;
     await supabase.storage
       .from('checkin-photos')
-      .remove(files.map((file) => `${userId}/${file.name}`));
+      .remove(valid.map((file) => `${userId}/${file.name}`));
+    if (valid.length < 100) break;
   }
 }
 
@@ -180,10 +206,17 @@ async function main() {
   const { data: legacySites } = await supabase.from('sites').select('id').limit(1);
   const legacySiteId = legacySites?.[0]?.id ?? null;
 
+  const existingUsers = await listAllAuthUsers();
+  const existingByEmail = new Map(
+    existingUsers
+      .filter((item) => item.email)
+      .map((item) => [item.email.toLowerCase(), item]),
+  );
+
   const results = [];
   const keepIds = new Set();
   for (const user of USERS) {
-    const { user: authUser, created } = await ensureUser(user);
+    const { user: authUser, created } = await ensureUser(user, existingByEmail);
     if (!authUser) throw new Error(`No se pudo crear ${user.email}`);
     keepIds.add(authUser.id);
 

@@ -68,15 +68,13 @@ function arg(name) {
 }
 
 const appJson = JSON.parse(readFileSync(path.join(ROOT, 'app.json'), 'utf8'));
-const version = arg('version') ?? appJson.expo?.version;
+const explicitVersion = arg('version');
+const explicitVersionCode = arg('version-code');
+let version = explicitVersion ?? appJson.expo?.version;
+let versionCode = explicitVersionCode ? Number(explicitVersionCode) : undefined;
 const notes = arg('notes');
 let apkUrl = arg('apk-url');
 let buildId = arg('build');
-
-if (!version) {
-  console.error('No se pudo determinar la versión. Usa --version 1.0.0');
-  process.exit(1);
-}
 
 if (!apkUrl) {
   console.log('Buscando el último APK preview terminado en EAS...');
@@ -97,7 +95,7 @@ if (!apkUrl) {
     {
       cwd: ROOT,
       encoding: 'utf8',
-      env: { ...process.env, EAS_NO_VCS: '1' },
+      env: { ...process.env },
       shell: process.platform === 'win32',
       stdio: ['ignore', 'pipe', 'pipe'],
     },
@@ -132,6 +130,20 @@ if (!apkUrl) {
   }
   apkUrl = chosen.artifacts.buildUrl;
   buildId = chosen.id;
+  if (!explicitVersion && typeof chosen.appVersion === 'string' && chosen.appVersion.trim()) {
+    version = chosen.appVersion.trim();
+  }
+  if (!explicitVersionCode && chosen.appBuildVersion) {
+    const parsedCode = Number.parseInt(String(chosen.appBuildVersion), 10);
+    if (Number.isFinite(parsedCode) && parsedCode > 0) {
+      versionCode = parsedCode;
+    }
+  }
+}
+
+if (!version) {
+  console.error('No se pudo determinar la versión. Usa --version 1.2.0');
+  process.exit(1);
 }
 
 const authHeaders = {
@@ -166,6 +178,7 @@ async function ensureBucket() {
 
 const manifest = {
   version,
+  ...(Number.isFinite(versionCode) ? { versionCode } : {}),
   apkUrl,
   ...(notes ? { notes } : {}),
   publishedAt: new Date().toISOString(),

@@ -167,6 +167,14 @@ select
     where n.nspname = 'public' and p.proname = 'admin_push_status'
   ) as admin_push_status,
   exists (
+    select 1 from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+    where n.nspname = 'public' and p.proname = 'admin_team_latest_signals'
+  ) as admin_team_latest_signals,
+  exists (
+    select 1 from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+    where n.nspname = 'public' and p.proname = 'run_minute_jobs'
+  ) as run_minute_jobs,
+  exists (
     select 1 from pg_trigger t
     join pg_class c on c.oid = t.tgrelid
     join pg_namespace n on n.oid = c.relnamespace
@@ -373,6 +381,8 @@ async function main() {
       'RPC register_push_token': row.register_push_token === true,
       'RPC unregister_push_token': row.unregister_push_token === true,
       'RPC admin_push_status': row.admin_push_status === true,
+      'RPC admin_team_latest_signals': row.admin_team_latest_signals === true,
+      'RPC run_minute_jobs (cron unificado)': row.run_minute_jobs === true,
       'Trigger push de solicitudes': row.push_trigger === true,
       'Trigger push de ubicación a administradores': row.checkin_push_trigger === true,
       'Trigger completar solicitud con checkin': row.complete_request_trigger === true,
