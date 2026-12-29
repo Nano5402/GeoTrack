@@ -183,6 +183,13 @@ export type PushLogEntry = {
 export type TeamMember = {
   profile: Profile;
   lastCheckin?: Checkin | null;
+  /** Último punto GPS del recorrido diario (fondo o checkin), si existe. */
+  lastPoint?: {
+    latitude: number;
+    longitude: number;
+    accuracyM: number | null;
+    capturedAt: string;
+  } | null;
   pendingRequests: number;
   /** Teléfonos con notificación push registrada para esta persona. */
   pushDevices?: number;

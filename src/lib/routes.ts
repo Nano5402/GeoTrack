@@ -26,6 +26,16 @@ export const ROUTE_STAY_RADIUS_M = 35;
 /** Distancia mínima entre dos puntos limpios consecutivos al empezar a moverse. */
 const MIN_WAYPOINT_STEP_M = 22;
 
+/**
+ * Horario diario del recorrido (hora local del dispositivo):
+ * de 7:30 a. m. a 4:45 p. m. Fuera de este horario no se registra trayecto ni
+ * se muestran puntos de fondo en Recorridos; las fotos con su ubicación se
+ * conservan siempre como evidencia.
+ */
+export const DAILY_ROUTE_START_MINUTE = 7 * 60 + 30;
+export const DAILY_ROUTE_END_MINUTE = 16 * 60 + 45;
+export const DAILY_ROUTE_WINDOW_LABEL = '7:30 a. m. – 4:45 p. m.';
+
 const MONTHS_SHORT = [
   'ene',
   'feb',
@@ -65,6 +75,25 @@ export function endOfLocalDay(value: string | number | Date): Date {
 export function shiftLocalDay(value: string | number | Date, days: number): Date {
   const start = startOfLocalDay(value);
   return new Date(start.getFullYear(), start.getMonth(), start.getDate() + days, 0, 0, 0, 0);
+}
+
+/** Minutos transcurridos desde la medianoche local (0–1439). */
+export function localMinuteOfDay(value: string | number | Date): number {
+  const date = value instanceof Date ? value : new Date(value);
+  return date.getHours() * 60 + date.getMinutes();
+}
+
+/** Indica si un instante cae dentro del horario del recorrido (07:30–16:45 locales). */
+export function isWithinDailyRouteWindow(value: string | number | Date): boolean {
+  const date = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(date.getTime())) return false;
+  const minute = localMinuteOfDay(date);
+  return minute >= DAILY_ROUTE_START_MINUTE && minute <= DAILY_ROUTE_END_MINUTE;
+}
+
+/** Deja solo los puntos capturados dentro del horario diario del recorrido. */
+export function filterDailyRouteWindow<T extends { capturedAt: string }>(points: T[]): T[] {
+  return points.filter((point) => isWithinDailyRouteWindow(point.capturedAt));
 }
 
 /** «Hoy», «Ayer» o «jue 24 dic». */
@@ -541,7 +570,7 @@ export function trackingReasonHint(reason: TrackingReason | string | null | unde
       return 'No se pudo iniciar el rastreo. Revisa los permisos de ubicación y notificaciones en los ajustes del teléfono y vuelve a intentarlo.';
     case 'active':
     default:
-      return 'Tu recorrido se registra en segundo plano mientras te desplazas, incluso si cierras la app. Recibirás un recordatorio diario a las 7:30 a. m.';
+      return 'Tu recorrido se registra en segundo plano de 7:30 a. m. a 4:45 p. m. (hora local), mientras te desplazas, incluso si cierras la app. Recibirás un recordatorio diario a las 7:30 a. m.';
   }
 }
 

@@ -15,6 +15,9 @@ export const LOCATION_CHANNEL_ID = 'ubicaciones';
 /** Canal Android del recordatorio diario de las 7:30 a. m. */
 export const REMINDER_CHANNEL_ID = 'recordatorios';
 
+/** Canal Android de alertas proactivas y recordatorios inteligentes. */
+export const ALERTS_CHANNEL_ID = 'alertas';
+
 /** Ruta que se abre al tocar una notificación de solicitud. */
 export const REQUEST_NOTIFICATION_URL = '/(tabs)/solicitudes';
 
@@ -99,6 +102,19 @@ export async function registerForPushNotificationsAsync(): Promise<PushRegistrat
         importance: AndroidImportance.HIGH,
         vibrationPattern: [0, 250, 250, 250],
         lightColor: '#2DF0B5',
+        lockscreenVisibility: AndroidNotificationVisibility.PUBLIC,
+        sound: 'default',
+        enableVibrate: true,
+        enableLights: true,
+        showBadge: true,
+      });
+      await Notifications.setNotificationChannelAsync(ALERTS_CHANNEL_ID, {
+        name: 'Alertas del equipo',
+        description:
+          'Alertas de rastreo inactivo, señal perdida, solicitudes vencidas y resumen diario.',
+        importance: AndroidImportance.HIGH,
+        vibrationPattern: [0, 250, 250, 250],
+        lightColor: '#FFC857',
         lockscreenVisibility: AndroidNotificationVisibility.PUBLIC,
         sound: 'default',
         enableVibrate: true,
@@ -206,6 +222,20 @@ export function notificationDestinationFromData(
   if (data.type === 'daily-reminder') {
     return {
       audience: 'employee',
+      url: url ?? '/(tabs)/index',
+    };
+  }
+
+  if (data.type === 'smart-reminder' || data.type === 'worker_reminder') {
+    return {
+      audience: 'employee',
+      url: url ?? '/(tabs)/index',
+    };
+  }
+
+  if (data.type === 'admin_alert' || data.type === 'admin_summary') {
+    return {
+      audience: 'supervisor',
       url: url ?? '/(tabs)/index',
     };
   }
