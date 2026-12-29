@@ -67,6 +67,7 @@ import {
   isTransientNetworkError,
   registerPushTokenRemote,
   sendTestPushRemote,
+  setUserTimezoneRemote,
   signInWithPassword,
   signOutRemote,
   subscribeToChanges,
@@ -80,6 +81,10 @@ import {
   registerForPushNotificationsAsync,
   type PushState,
 } from '@/lib/push';
+import {
+  cancelSmartRouteReminders,
+  ensureSmartRouteReminders,
+} from '@/lib/smart-reminders';
 import type {
   AppMode,
   Checkin,
@@ -123,13 +128,20 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [tracking, setTracking] = useState<WorkerTrackingState>(() =>
     inactiveTrackingState(),
   );
+  const trackingRef = useRef<WorkerTrackingState>(tracking);
   const trackingSyncRef = useRef<{ key: string; at: number } | null>(null);
   const profileRef = useRef<Profile | null>(null);
   const modeRef = useRef<AppMode | null>(null);
+  const refreshInFlightRef = useRef<Promise<void> | null>(null);
+  const refreshQueuedRef = useRef(false);
 
   useEffect(() => {
     pushStateRef.current = pushState;
   }, [pushState]);
+
+  useEffect(() => {
+    trackingRef.current = tracking;
+  }, [tracking]);
 
   useEffect(() => {
     profileRef.current = profile;
@@ -336,6 +348,27 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
   }, [mode, profileId, unregisterStoredPushToken]);
 
+  const syncSmartReminders = useCallback(
+    async (snapshot: WorkerTrackingState, requestPermission = false) => {
+      const currentProfile = profileRef.current;
+      if (
+        modeRef.current !== 'remote' ||
+        !currentProfile ||
+        currentProfile.role !== 'employee' ||
+        !snapshot.supported
+      ) {
+        return;
+      }
+      await ensureSmartRouteReminders({
+        employeeId: currentProfile.id,
+        trackingActive: snapshot.active,
+        requestPermission,
+        now: new Date(),
+      });
+    },
+    [],
+  );
+
   const enableNotifications = useCallback(async () => {
     await syncPushNotifications();
     const reminder = await ensureDailyRouteReminder({ requestPermission: true });
@@ -345,8 +378,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
           ? prev
           : { ...prev, reminderScheduled: reminder.scheduled },
       );
+      await syncSmartReminders(trackingRef.current, true);
     }
-  }, [syncPushNotifications]);
+  }, [syncPushNotifications, syncSmartReminders]);
 
   // Registra o actualiza el token del dispositivo con la sesión activa
   // (trabajador o administrador) para recibir sus avisos push.
@@ -356,6 +390,15 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }, 0);
     return () => clearTimeout(timer);
   }, [mode, profileId, syncPushNotifications]);
+
+  // Guarda la zona horaria del usuario para que las alertas push del equipo
+  // se calculen con su hora local (7:45 a. m., cierre y resumen diario).
+  useEffect(() => {
+    if (mode !== 'remote' || !profileId) return;
+    void setUserTimezoneRemote().catch((timezoneError) => {
+      console.warn('No se pudo guardar la zona horaria:', timezoneError);
+    });
+  }, [mode, profileId]);
 
   const signOut = useCallback(async () => {
     setActionLoading(true);
@@ -377,6 +420,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       }
       await stopRouteTracking();
       await cancelDailyRouteReminder();
+      await cancelSmartRouteReminders();
       await AsyncStorage.removeItem(MODE_KEY);
       setMode(null);
       setProfile(null);
@@ -395,32 +439,53 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, [mode, profile, unregisterStoredPushToken]);
 
   const refresh = useCallback(async () => {
-    if (!mode || !profile) return;
+    const activeMode = modeRef.current;
+    const activeProfile = profileRef.current;
+    if (!activeMode || !activeProfile) return;
 
-    setRefreshing(true);
-    try {
-      if (mode === 'demo') {
-        const [data, nextTeam, nextUsers] = await Promise.all([
-          demoLoad(),
-          demoTeam(),
-          demoUsers(),
-        ]);
-        setProfile(data.profile);
-        setCheckins(data.checkins);
-        setRequests(data.requests);
-        setTeam(nextTeam);
-        setUsers(nextUsers);
-      } else {
-        const freshProfile = (await fetchProfileById(profile.id)) ?? profile;
-        await loadRemoteData(freshProfile);
-      }
-      setError(null);
-    } catch (refreshError) {
-      setError(toMessage(refreshError));
-    } finally {
-      setRefreshing(false);
+    if (refreshInFlightRef.current) {
+      refreshQueuedRef.current = true;
+      return refreshInFlightRef.current;
     }
-  }, [loadRemoteData, mode, profile]);
+
+    const run = (async () => {
+      setRefreshing(true);
+      try {
+        do {
+          refreshQueuedRef.current = false;
+          const currentMode = modeRef.current;
+          const currentProfile = profileRef.current;
+          if (!currentMode || !currentProfile) break;
+
+          if (currentMode === 'demo') {
+            const [data, nextTeam, nextUsers] = await Promise.all([
+              demoLoad(),
+              demoTeam(),
+              demoUsers(),
+            ]);
+            setProfile(data.profile);
+            setCheckins(data.checkins);
+            setRequests(data.requests);
+            setTeam(nextTeam);
+            setUsers(nextUsers);
+          } else {
+            const freshProfile =
+              (await fetchProfileById(currentProfile.id)) ?? currentProfile;
+            await loadRemoteData(freshProfile);
+          }
+          setError(null);
+        } while (refreshQueuedRef.current);
+      } catch (refreshError) {
+        setError(toMessage(refreshError));
+      } finally {
+        setRefreshing(false);
+        refreshInFlightRef.current = null;
+      }
+    })();
+
+    refreshInFlightRef.current = run;
+    return run;
+  }, [loadRemoteData]);
 
   const refreshPending = useCallback(async () => {
     const items = profileId ? await loadPendingCheckins(profileId) : [];
@@ -532,33 +597,32 @@ export function AppProvider({ children }: { children: ReactNode }) {
     };
   }, [mode, profileId, syncPushNotifications]);
 
-  // Reintenta automáticamente los envíos pendientes: al volver a primer plano,
-  // cuando cambia la cola y cada 20 s mientras quede algo por enviar.
+  // Reintenta automáticamente los envíos pendientes: al volver a primer plano
+  // y cada 20 s únicamente mientras haya elementos en la cola offline.
+  const hasPendingCheckins = pendingCheckins.length > 0;
   useEffect(() => {
-    if (mode !== 'remote' || !profile || profile.role !== 'employee') return;
-    const employeeId = profile.id;
-    const initial = setTimeout(() => {
-      void loadPendingCheckins(employeeId).then((items) => {
-        if (items.length > 0) void syncPending();
-      });
-    }, 0);
-
-    const timer = setInterval(() => {
-      void loadPendingCheckins(employeeId).then((items) => {
-        if (items.length > 0) void syncPending();
-      });
-    }, 20_000);
-
+    if (mode !== 'remote' || !workerId) return;
     const subscription = AppState.addEventListener('change', (nextState) => {
       if (nextState === 'active') void syncPending();
     });
+    if (!hasPendingCheckins) {
+      return () => {
+        subscription.remove();
+      };
+    }
+    const initial = setTimeout(() => {
+      void syncPending();
+    }, 0);
+    const timer = setInterval(() => {
+      void syncPending();
+    }, 20_000);
 
     return () => {
       clearTimeout(initial);
       clearInterval(timer);
       subscription.remove();
     };
-  }, [mode, profile, syncPending]);
+  }, [hasPendingCheckins, mode, syncPending, workerId]);
 
   /* ---------------------- Rastreo del recorrido diario ---------------------- */
 
@@ -627,8 +691,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
     const reminder = await ensureDailyRouteReminder({ requestPermission: true });
     snapshot = { ...snapshot, reminderScheduled: reminder.scheduled };
     setTracking(snapshot);
+    trackingRef.current = snapshot;
     await persistTrackingStatus(currentProfile.id, snapshot);
-  }, [persistTrackingStatus]);
+    await syncSmartReminders(snapshot, true);
+  }, [persistTrackingStatus, syncSmartReminders]);
 
   // Al iniciar sesión (o restaurar la sesión) de un trabajador: activa el
   // usuario de la tarea, arranca el rastreo si los permisos ya están dados,
@@ -655,7 +721,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
       snapshot = { ...snapshot, reminderScheduled: reminder.scheduled };
       if (cancelled) return;
       setTracking(snapshot);
+      trackingRef.current = snapshot;
       await persistTrackingStatus(workerId, snapshot);
+      await syncSmartReminders(snapshot);
       const uploaded = await flushRouteQueue(workerId);
       if (cancelled || uploaded === 0) return;
       const [count, lastPointAt] = await Promise.all([
@@ -671,7 +739,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     return () => {
       cancelled = true;
     };
-  }, [mode, persistTrackingStatus, workerId]);
+  }, [mode, persistTrackingStatus, syncSmartReminders, workerId]);
 
   // Reenvía puntos pendientes cada 30 s y al volver a primer plano; al volver
   // de los ajustes del sistema reintenta el arranque y el recordatorio.
@@ -698,7 +766,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
     const subscription = AppState.addEventListener('change', (nextState) => {
       if (nextState !== 'active') return;
       void syncPoints();
-      void refreshRouteTracking();
+      void refreshRouteTracking().then(async () => {
+        await syncSmartReminders(trackingRef.current);
+      });
       void ensureDailyRouteReminder().then((reminder) => {
         setTracking((prev) =>
           prev.reminderScheduled === reminder.scheduled
@@ -712,7 +782,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       clearInterval(interval);
       subscription.remove();
     };
-  }, [mode, refreshRouteTracking, workerId]);
+  }, [mode, refreshRouteTracking, syncSmartReminders, workerId]);
 
   // Cuando el registro push queda activo (permiso de notificaciones concedido)
   // nos aseguramos de que el recordatorio de las 7:30 a. m. esté programado.
@@ -727,20 +797,23 @@ export function AppProvider({ children }: { children: ReactNode }) {
         );
         return;
       }
-      void ensureDailyRouteReminder().then((reminder) => {
+      void ensureDailyRouteReminder().then(async (reminder) => {
         if (cancelled) return;
         setTracking((prev) =>
           prev.reminderScheduled === reminder.scheduled
             ? prev
             : { ...prev, reminderScheduled: reminder.scheduled },
         );
+        if (reminder.scheduled) {
+          await syncSmartReminders(trackingRef.current);
+        }
       });
     }, 0);
     return () => {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [mode, pushState.state, workerId]);
+  }, [mode, pushState.state, syncSmartReminders, workerId]);
 
   /* ------------------------------ Realtime ------------------------------ */
 
@@ -752,7 +825,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, [mode]);
 
   useEffect(() => {
-    if (mode !== 'remote' || !profile) return;
+    if (mode !== 'remote' || !profileId) return;
 
     let timer: ReturnType<typeof setTimeout> | null = null;
     const unsubscribe = subscribeToChanges(() => {
@@ -766,7 +839,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       if (timer) clearTimeout(timer);
       unsubscribe();
     };
-  }, [mode, profile]);
+  }, [mode, profileId]);
 
   const submitCheckin = useCallback(
     async (input: NewCheckinInput): Promise<SubmitCheckinResult> => {

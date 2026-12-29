@@ -1,8 +1,9 @@
 import { Ionicons } from '@expo/vector-icons';
 import { router, useFocusEffect } from 'expo-router';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Pressable,
   ScrollView,
   StyleSheet,
   Text,
@@ -26,14 +27,27 @@ import {
 } from '@/components/ui';
 import { useApp } from '@/hooks/useApp';
 import { demoFetchLocationPoints, demoTrackingStatuses } from '@/lib/demo';
+import { exportDocument } from '@/lib/document-export';
 import { formatRelative, formatTime } from '@/lib/geo';
+import type { ExportFormat, ExportOutcome } from '@/lib/history-report';
+import {
+  buildRouteReport,
+  buildRouteReportCsv,
+  buildRouteReportHtml,
+  compareRouteDays,
+  computeRouteStops,
+  routeReportFilename,
+} from '@/lib/route-insights';
 import {
   cleanRoutePoints,
   computeRouteStats,
+  DAILY_ROUTE_WINDOW_LABEL,
+  filterDailyRouteWindow,
   formatDayLabel,
   formatDayLong,
   formatDistance,
   formatDuration,
+  isWithinDailyRouteWindow,
   localDateKey,
   shiftLocalDay,
   sortRoutePoints,
@@ -91,20 +105,49 @@ function adminTrackingHint(status: TrackingStatus | null): string {
   }
 }
 
-function WorkerRouteCard({
+function exportOutcomeMessage(outcome: ExportOutcome): string {
+  if (outcome === 'print') {
+    return 'Se abrió la ventana de impresión: elige «Guardar como PDF».';
+  }
+  if (outcome === 'downloaded') {
+    return 'Descarga iniciada en tu navegador.';
+  }
+  return 'Archivo generado. Elige dónde guardarlo o compartirlo.';
+}
+
+const MAX_AUTO_MOUNTED_MAPS = 6;
+
+const WorkerRouteCard = memo(function WorkerRouteCard({
   member,
   points,
+  previousPoints,
+  day,
   status,
   photoByCheckinId,
   wide,
+  generatedBy,
+  autoMountMap,
 }: {
   member: TeamMember;
   points: LocationPoint[];
+  previousPoints: LocationPoint[];
+  day: Date;
   status: TrackingStatus | null;
   photoByCheckinId: Map<string, string>;
   wide: boolean;
+  generatedBy: string | null;
+  autoMountMap: boolean;
 }) {
-  const ordered = useMemo(() => sortRoutePoints(points), [points]);
+  const allOrdered = useMemo(() => sortRoutePoints(points), [points]);
+  // El trayecto y las estadísticas solo cubren el horario diario (07:30–16:45).
+  const ordered = useMemo(() => filterDailyRouteWindow(allOrdered), [allOrdered]);
+  // Las fotos son evidencia: se muestran como marcadores aunque caigan fuera
+  // del horario del recorrido.
+  const photoPoints = useMemo(
+    () => allOrdered.filter((point) => point.source === 'checkin'),
+    [allOrdered],
+  );
+  const photoCount = photoPoints.length;
   const cleaned = useMemo(() => cleanRoutePoints(ordered), [ordered]);
   const cleanedKey = useMemo(
     () =>
@@ -118,10 +161,77 @@ function WorkerRouteCard({
     route: StreetMatchedRoute;
   } | null>(null);
   const [fitSignal, setFitSignal] = useState(0);
+  const [exporting, setExporting] = useState<ExportFormat | null>(null);
+  const [exportNotice, setExportNotice] = useState<string | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
+  const [manualMapOpen, setManualMapOpen] = useState(false);
+  const mapActive = autoMountMap || manualMapOpen;
   const active = Boolean(status?.active);
 
+  const report = useMemo(
+    () =>
+      buildRouteReport({
+        employee: {
+          id: member.profile.id,
+          fullName: member.profile.fullName,
+          username: member.profile.username,
+        },
+        day,
+        points,
+        generatedBy,
+      }),
+    [day, generatedBy, member.profile.fullName, member.profile.id, member.profile.username, points],
+  );
+
+  const previousSummary = useMemo(() => {
+    if (previousPoints.length === 0) return null;
+    const inWindow = filterDailyRouteWindow(sortRoutePoints(previousPoints));
+    const previousCleaned = cleanRoutePoints(inWindow);
+    return {
+      stats: computeRouteStats(inWindow, { cleaned: previousCleaned }),
+      stops: computeRouteStops(inWindow).length,
+    };
+  }, [previousPoints]);
+
+  const comparison = useMemo(
+    () =>
+      compareRouteDays(
+        report.stats,
+        previousSummary?.stats,
+        report.stopCount,
+        previousSummary?.stops ?? 0,
+      ),
+    [previousSummary?.stats, previousSummary?.stops, report.stats, report.stopCount],
+  );
+
+  const runExport = async (format: ExportFormat) => {
+    if (exporting) return;
+    setExporting(format);
+    setExportNotice(null);
+    setExportError(null);
+    try {
+      const outcome = await exportDocument(
+        {
+          filename: routeReportFilename(report, format),
+          csv: buildRouteReportCsv(report),
+          html: buildRouteReportHtml(report),
+        },
+        format,
+      );
+      setExportNotice(exportOutcomeMessage(outcome));
+    } catch (error) {
+      setExportError(
+        error instanceof Error
+          ? error.message
+          : 'No se pudo exportar el recorrido.',
+      );
+    } finally {
+      setExporting(null);
+    }
+  };
+
   useEffect(() => {
-    if (cleaned.length < 2) return;
+    if (!mapActive || cleaned.length < 2) return;
     let cancelled = false;
     void matchRouteToStreets(cleaned)
       .then((route) => {
@@ -133,7 +243,7 @@ function WorkerRouteCard({
     return () => {
       cancelled = true;
     };
-  }, [cleaned, cleanedKey]);
+  }, [cleaned, cleanedKey, mapActive]);
 
   const matched =
     cleaned.length >= 2 && matchedState?.key === cleanedKey
@@ -163,39 +273,39 @@ function WorkerRouteCard({
   const isStationary = cleaned.length === 1;
 
   const markers = useMemo<MapMarker[]>(() => {
-    if (cleaned.length === 0) return [];
     const list: MapMarker[] = [];
-    if (routePath.length > 1) {
-      const first = routePath[0];
-      const last = routePath[routePath.length - 1];
-      list.push({
-        id: 'start',
-        latitude: first.latitude,
-        longitude: first.longitude,
-        kind: 'start',
-        color: colors.primary,
-      });
-      list.push({
-        id: 'end',
-        latitude: last.latitude,
-        longitude: last.longitude,
-        kind: 'end',
-        color: colors.cyan,
-        pulse: active,
-      });
-    } else {
-      const only = cleaned[0];
-      list.push({
-        id: 'only',
-        latitude: only.latitude,
-        longitude: only.longitude,
-        kind: 'start',
-        color: colors.primary,
-        pulse: active,
-      });
+    if (cleaned.length > 0) {
+      if (routePath.length > 1) {
+        const first = routePath[0];
+        const last = routePath[routePath.length - 1];
+        list.push({
+          id: 'start',
+          latitude: first.latitude,
+          longitude: first.longitude,
+          kind: 'start',
+          color: colors.primary,
+        });
+        list.push({
+          id: 'end',
+          latitude: last.latitude,
+          longitude: last.longitude,
+          kind: 'end',
+          color: colors.cyan,
+          pulse: active,
+        });
+      } else {
+        const only = cleaned[0];
+        list.push({
+          id: 'only',
+          latitude: only.latitude,
+          longitude: only.longitude,
+          kind: 'start',
+          color: colors.primary,
+          pulse: active,
+        });
+      }
     }
-    for (const point of ordered) {
-      if (point.source !== 'checkin') continue;
+    for (const point of photoPoints) {
       list.push({
         id: point.checkinId ? `checkin:${point.checkinId}` : `pt:${point.id}`,
         latitude: point.latitude,
@@ -207,7 +317,7 @@ function WorkerRouteCard({
       });
     }
     return list;
-  }, [active, cleaned, ordered, photoByCheckinId, routePath]);
+  }, [active, cleaned, photoByCheckinId, photoPoints, routePath]);
 
   const polylines = useMemo<MapPolyline[]>(() => {
     if (routePath.length < 2) return [];
@@ -288,7 +398,7 @@ function WorkerRouteCard({
         ) : null}
       </View>
 
-      {ordered.length === 0 ? (
+      {allOrdered.length === 0 ? (
         <View style={[styles.mapEmpty, { height: wide ? 240 : 190 }]}>
           <View style={styles.mapEmptyIcon}>
             <Ionicons
@@ -306,9 +416,27 @@ function WorkerRouteCard({
           </Text>
           <Text style={styles.mapEmptyText}>
             {active
-              ? 'Cuando el teléfono envíe la primera lectura GPS aparecerá aquí automáticamente.'
-              : 'El recorrido aparecerá cuando el trabajador active el rastreo en segundo plano y el teléfono registre puntos.'}
+              ? `Cuando el teléfono envíe la primera lectura GPS dentro del horario (${DAILY_ROUTE_WINDOW_LABEL}) aparecerá aquí automáticamente.`
+              : `El recorrido aparecerá cuando el trabajador active el rastreo; se registra de ${DAILY_ROUTE_WINDOW_LABEL} (hora local).`}
           </Text>
+        </View>
+      ) : !mapActive ? (
+        <View style={[styles.mapEmpty, { height: wide ? 240 : 196 }]}>
+          <View style={styles.mapEmptyIcon}>
+            <Ionicons name="map-outline" size={24} color={colors.cyan} />
+          </View>
+          <Text style={styles.mapEmptyTitle}>
+            {formatDistance(stats.distanceMeters)} · {stats.pointCount} puntos GPS
+          </Text>
+          <Text style={styles.mapEmptyText}>
+            El mapa interactivo está en reposo para ahorrar memoria con equipos grandes.
+          </Text>
+          <Button
+            label="Abrir mapa del recorrido"
+            icon="navigate-outline"
+            variant="secondary"
+            onPress={() => setManualMapOpen(true)}
+          />
         </View>
       ) : (
         <View style={styles.mapFrame}>
@@ -329,11 +457,13 @@ function WorkerRouteCard({
           <View style={styles.mapTag} pointerEvents="none">
             <View style={styles.mapTagDot} />
             <Text style={styles.mapTagText}>
-              {isStationary
-                ? 'EN EL MISMO SITIO'
-                : active
-                  ? 'EN RUTA AHORA'
-                  : 'RECORRIDO EN MAPA'}
+              {cleaned.length === 0
+                ? 'FOTOS DEL DÍA'
+                : isStationary
+                  ? 'EN EL MISMO SITIO'
+                  : active
+                    ? 'EN RUTA AHORA'
+                    : 'RECORRIDO EN MAPA'}
             </Text>
           </View>
           <View style={styles.mapFitButton}>
@@ -347,7 +477,7 @@ function WorkerRouteCard({
             />
           </View>
           <View style={styles.mapLegend} pointerEvents="none">
-            {isStationary ? (
+            {cleaned.length === 0 ? null : isStationary ? (
               <View style={styles.legendItem}>
                 <View style={[styles.legendStart, { backgroundColor: colors.primary }]} />
                 <Text style={styles.legendText}>En el sitio · sin desplazamiento</Text>
@@ -364,11 +494,11 @@ function WorkerRouteCard({
                 </View>
               </>
             )}
-            {stats.checkinCount > 0 ? (
+            {photoCount > 0 ? (
               <View style={styles.legendItem}>
                 <View style={[styles.legendPhoto, { borderColor: colors.warning }]} />
                 <Text style={styles.legendText}>
-                  {stats.checkinCount} foto{stats.checkinCount === 1 ? '' : 's'}
+                  {photoCount} foto{photoCount === 1 ? '' : 's'}
                 </Text>
               </View>
             ) : null}
@@ -417,13 +547,225 @@ function WorkerRouteCard({
               <Ionicons
                 name="camera-outline"
                 size={13}
-                color={stats.checkinCount > 0 ? colors.warning : colors.faint}
+                color={photoCount > 0 ? colors.warning : colors.faint}
               />
               <Text style={styles.tripFootText}>
-                {stats.checkinCount} foto{stats.checkinCount === 1 ? '' : 's'}
+                {photoCount} foto{photoCount === 1 ? '' : 's'}
               </Text>
             </View>
           </View>
+        </View>
+      ) : null}
+
+      {ordered.length > 0 ? (
+        <View style={styles.insightBlock}>
+          <Text style={styles.insightHeading}>Comparación con el día anterior</Text>
+          {comparison.hasPrevious ? (
+            <View style={styles.compareRow}>
+              <View style={styles.compareItem}>
+                <Text style={styles.compareLabel}>Distancia</Text>
+                <Text style={styles.compareValue}>
+                  {formatDistance(comparison.previousDistanceMeters)}
+                </Text>
+                <Text
+                  style={[
+                    styles.compareDelta,
+                    comparison.distanceDeltaMeters >= 0
+                      ? { color: colors.primary }
+                      : { color: colors.warning },
+                  ]}
+                >
+                  {comparison.distanceDeltaMeters >= 0 ? '+' : '−'}
+                  {formatDistance(Math.abs(comparison.distanceDeltaMeters))}
+                </Text>
+              </View>
+              <View style={styles.compareItem}>
+                <Text style={styles.compareLabel}>Duración</Text>
+                <Text style={styles.compareValue}>
+                  {formatDuration(comparison.previousDurationMs)}
+                </Text>
+                <Text
+                  style={[
+                    styles.compareDelta,
+                    comparison.durationDeltaMs >= 0
+                      ? { color: colors.primary }
+                      : { color: colors.warning },
+                  ]}
+                >
+                  {comparison.durationDeltaMs >= 0 ? '+' : '−'}
+                  {formatDuration(Math.abs(comparison.durationDeltaMs))}
+                </Text>
+              </View>
+              <View style={styles.compareItem}>
+                <Text style={styles.compareLabel}>Paradas</Text>
+                <Text style={styles.compareValue}>{comparison.previousStopCount}</Text>
+                <Text
+                  style={[
+                    styles.compareDelta,
+                    comparison.stopDelta >= 0
+                      ? { color: colors.primary }
+                      : { color: colors.warning },
+                  ]}
+                >
+                  {comparison.stopDelta >= 0 ? '+' : '−'}
+                  {Math.abs(comparison.stopDelta)}
+                </Text>
+              </View>
+              <View style={styles.compareItem}>
+                <Text style={styles.compareLabel}>Puntos</Text>
+                <Text style={styles.compareValue}>{comparison.previousPointCount}</Text>
+                <Text
+                  style={[
+                    styles.compareDelta,
+                    comparison.pointDelta >= 0
+                      ? { color: colors.primary }
+                      : { color: colors.warning },
+                  ]}
+                >
+                  {comparison.pointDelta >= 0 ? '+' : '−'}
+                  {Math.abs(comparison.pointDelta)}
+                </Text>
+              </View>
+            </View>
+          ) : (
+            <Text style={styles.insightEmpty}>
+              Sin recorrido del día anterior dentro del horario para comparar.
+            </Text>
+          )}
+        </View>
+      ) : null}
+
+      {ordered.length >= 2 ? (
+        <View style={styles.insightBlock}>
+          <Text style={styles.insightHeading}>
+            Paradas y tiempos · {report.stopCount}
+          </Text>
+          {report.stops.length === 0 ? (
+            <Text style={styles.insightEmpty}>
+              Sin paradas de 5 minutos o más dentro del horario.
+            </Text>
+          ) : (
+            report.stops.slice(0, 5).map((stop) => (
+              <View key={`${stop.index}-${stop.startedAt}`} style={styles.stopRow}>
+                <View style={styles.stopIndex}>
+                  <Text style={styles.stopIndexText}>{stop.index}</Text>
+                </View>
+                <View style={styles.flex}>
+                  <Text style={styles.stopTitle}>
+                    {formatTime(stop.startedAt)} – {formatTime(stop.endedAt)}
+                  </Text>
+                  <Text style={styles.stopMeta} numberOfLines={1}>
+                    {formatDuration(stop.durationMs)} · {stop.pointCount} lecturas ·{' '}
+                    {stop.latitude.toFixed(5)}, {stop.longitude.toFixed(5)}
+                  </Text>
+                </View>
+              </View>
+            ))
+          )}
+          {report.stops.length > 5 ? (
+            <Text style={styles.insightEmpty}>
+              Y {report.stops.length - 5} parada
+              {report.stops.length - 5 === 1 ? '' : 's'} más en la exportación.
+            </Text>
+          ) : null}
+        </View>
+      ) : null}
+
+      {report.timeline.length > 0 ? (
+        <View style={styles.insightBlock}>
+          <Text style={styles.insightHeading}>Línea de tiempo del día</Text>
+          {report.timeline.slice(0, 6).map((event) => {
+            const content = (
+              <>
+                <View
+                  style={[
+                    styles.timelineDot,
+                    {
+                      backgroundColor:
+                        event.kind === 'photo'
+                          ? colors.warning
+                          : event.kind === 'stop'
+                            ? colors.info
+                            : event.kind === 'end'
+                              ? colors.cyan
+                              : colors.primary,
+                    },
+                  ]}
+                />
+                <Text style={styles.timelineTime}>{formatTime(event.at)}</Text>
+                <View style={styles.flex}>
+                  <Text style={styles.timelineTitle}>
+                    {event.title}
+                    {event.checkinId ? ' · ver foto' : ''}
+                  </Text>
+                  <Text style={styles.timelineDetail} numberOfLines={2}>
+                    {event.detail}
+                  </Text>
+                </View>
+              </>
+            );
+            return event.checkinId ? (
+              <Pressable
+                key={event.id}
+                onPress={() => router.push(`/visita/${event.checkinId}`)}
+                style={({ pressed }) => [
+                  styles.timelineRow,
+                  pressed && { opacity: 0.75 },
+                ]}
+                accessibilityRole="button"
+                accessibilityLabel={`${event.title}. ${event.detail}`}
+              >
+                {content}
+              </Pressable>
+            ) : (
+              <View key={event.id} style={styles.timelineRow}>
+                {content}
+              </View>
+            );
+          })}
+          {report.timeline.length > 6 ? (
+            <Text style={styles.insightEmpty}>
+              Y {report.timeline.length - 6} evento
+              {report.timeline.length - 6 === 1 ? '' : 's'} más en la exportación.
+            </Text>
+          ) : null}
+        </View>
+      ) : null}
+
+      {allOrdered.length > 0 || photoPoints.length > 0 ? (
+        <View style={styles.exportBlock}>
+          <View style={styles.exportTextWrap}>
+            <Text style={styles.exportTitle}>Exportar recorrido</Text>
+            <Text style={styles.exportMeta}>
+              Paradas, tiempos y línea de tiempo en CSV o PDF, sin fotografías.
+            </Text>
+          </View>
+          <View style={styles.exportActions}>
+            <Button
+              label="CSV"
+              icon="document-text-outline"
+              variant="secondary"
+              loading={exporting === 'csv'}
+              disabled={exporting !== null}
+              onPress={() => void runExport('csv')}
+              style={styles.exportButton}
+            />
+            <Button
+              label="PDF"
+              icon="download-outline"
+              variant="secondary"
+              loading={exporting === 'pdf'}
+              disabled={exporting !== null}
+              onPress={() => void runExport('pdf')}
+              style={styles.exportButton}
+            />
+          </View>
+          {exportNotice ? (
+            <Text style={styles.exportNotice}>{exportNotice}</Text>
+          ) : null}
+          {exportError ? (
+            <Text style={styles.exportError}>{exportError}</Text>
+          ) : null}
         </View>
       ) : null}
 
@@ -434,10 +776,10 @@ function WorkerRouteCard({
       ) : null}
     </Card>
   );
-}
+});
 
 export default function AdminRoutesScreen() {
-  const { mode, team, checkins, refresh, refreshing } = useApp();
+  const { mode, team, checkins, profile, refresh, refreshing } = useApp();
   const { width } = useWindowDimensions();
   const wide = width >= 900;
 
@@ -446,27 +788,93 @@ export default function AdminRoutesScreen() {
   const dayKey = localDateKey(selectedDay);
   const fromIso = useMemo(() => startOfLocalDay(selectedDay).toISOString(), [selectedDay]);
   const toIso = useMemo(() => endOfLocalDay(selectedDay).toISOString(), [selectedDay]);
+  const previousDay = useMemo(() => shiftLocalDay(selectedDay, -1), [selectedDay]);
+  const previousFromIso = useMemo(
+    () => startOfLocalDay(previousDay).toISOString(),
+    [previousDay],
+  );
+  const previousToIso = useMemo(
+    () => endOfLocalDay(previousDay).toISOString(),
+    [previousDay],
+  );
 
   const [points, setPoints] = useState<LocationPoint[]>([]);
+  const [previousData, setPreviousData] = useState<{
+    dayKey: string;
+    points: LocationPoint[];
+  } | null>(null);
   const [pointsLoading, setPointsLoading] = useState(true);
   const [pointsError, setPointsError] = useState<string | null>(null);
   const [statuses, setStatuses] = useState<Record<string, TrackingStatus>>({});
   const pointsSeq = useRef(0);
   const statusesSeq = useRef(0);
+  const currentDayKeyRef = useRef<string>('');
+  const latestCreatedAtRef = useRef<string | null>(null);
+  const previousCacheRef = useRef<{ dayKey: string; points: LocationPoint[] } | null>(
+    null,
+  );
 
   const loadPoints = useCallback(
-    async (options?: { silent?: boolean }) => {
+    async (options?: { silent?: boolean; incremental?: boolean }) => {
       if (mode !== 'remote' && mode !== 'demo') return;
       const seq = pointsSeq.current + 1;
       pointsSeq.current = seq;
       if (!options?.silent) setPointsLoading(true);
       try {
-        const next =
+        const canIncremental =
+          Boolean(options?.incremental) &&
+          mode === 'remote' &&
+          currentDayKeyRef.current === dayKey &&
+          Boolean(latestCreatedAtRef.current);
+
+        if (canIncremental && latestCreatedAtRef.current) {
+          const delta = await fetchRoutePointsRange(fromIso, toIso, {
+            afterCreatedIso: latestCreatedAtRef.current,
+          });
+          if (pointsSeq.current !== seq) return;
+          if (delta.length > 0) {
+            let maxCreated = latestCreatedAtRef.current;
+            for (const pt of delta) {
+              if (!maxCreated || pt.createdAt > maxCreated) maxCreated = pt.createdAt;
+            }
+            latestCreatedAtRef.current = maxCreated;
+            setPoints((prev) => {
+              const seen = new Set(prev.map((item) => item.id));
+              const additions = delta.filter((item) => !seen.has(item.id));
+              return additions.length > 0 ? [...prev, ...additions] : prev;
+            });
+          }
+          setPointsError(null);
+          return;
+        }
+
+        const fetchRange = (from: string, to: string) =>
           mode === 'demo'
-            ? await demoFetchLocationPoints(fromIso, toIso)
-            : await fetchRoutePointsRange(fromIso, toIso);
+            ? demoFetchLocationPoints(from, to)
+            : fetchRoutePointsRange(from, to);
+
+        const next = await fetchRange(fromIso, toIso);
+        let previous: LocationPoint[] = [];
+        if (previousCacheRef.current?.dayKey === dayKey) {
+          previous = previousCacheRef.current.points;
+        } else {
+          try {
+            previous = await fetchRange(previousFromIso, previousToIso);
+            previousCacheRef.current = { dayKey, points: previous };
+          } catch (previousError) {
+            console.warn('No se pudo cargar el recorrido del día anterior:', previousError);
+          }
+        }
         if (pointsSeq.current !== seq) return;
+
+        let maxCreated: string | null = null;
+        for (const pt of next) {
+          if (!maxCreated || pt.createdAt > maxCreated) maxCreated = pt.createdAt;
+        }
+        currentDayKeyRef.current = dayKey;
+        latestCreatedAtRef.current = maxCreated;
         setPoints(next);
+        setPreviousData({ dayKey, points: previous });
         setPointsError(null);
       } catch (error) {
         if (pointsSeq.current !== seq) return;
@@ -479,7 +887,7 @@ export default function AdminRoutesScreen() {
         if (pointsSeq.current === seq) setPointsLoading(false);
       }
     },
-    [fromIso, mode, toIso],
+    [dayKey, fromIso, mode, previousFromIso, previousToIso, toIso],
   );
 
   const loadStatuses = useCallback(
@@ -531,8 +939,8 @@ export default function AdminRoutesScreen() {
       onPoints: () => {
         if (pointTimer) clearTimeout(pointTimer);
         pointTimer = setTimeout(() => {
-          void loadPoints({ silent: true });
-        }, 1200);
+          void loadPoints({ silent: true, incremental: true });
+        }, 1800);
       },
       onStatuses: () => {
         if (statusTimer) clearTimeout(statusTimer);
@@ -575,6 +983,17 @@ export default function AdminRoutesScreen() {
     return map;
   }, [points]);
 
+  const previousPointsByEmployee = useMemo(() => {
+    const map = new Map<string, LocationPoint[]>();
+    const prevList = previousData?.dayKey === dayKey ? previousData.points : [];
+    for (const point of prevList) {
+      const list = map.get(point.employeeId);
+      if (list) list.push(point);
+      else map.set(point.employeeId, [point]);
+    }
+    return map;
+  }, [dayKey, previousData]);
+
   // Miniatura de la foto de cada envío para mostrarla como marcador en el mapa.
   const photoByCheckinId = useMemo(() => {
     const map = new Map<string, string>();
@@ -592,9 +1011,35 @@ export default function AdminRoutesScreen() {
     (member) => (statuses[member.profile.id] ?? member.trackingStatus)?.active,
   ).length;
 
-  const totalPoints = points.length;
-  const totalTracked = team.filter(
-    (member) => (pointsByEmployee.get(member.profile.id)?.length ?? 0) > 0,
+  const routeSummaries = useMemo(
+    () =>
+      team.map((member) => {
+        const memberPoints = pointsByEmployee.get(member.profile.id) ?? [];
+        const ordered = filterDailyRouteWindow(sortRoutePoints(memberPoints));
+        const cleaned = cleanRoutePoints(ordered);
+        const stats = computeRouteStats(ordered, { cleaned });
+        const stops = computeRouteStops(ordered).length;
+        const photos = memberPoints.filter((point) => point.source === 'checkin').length;
+        const status = statuses[member.profile.id] ?? member.trackingStatus ?? null;
+        return {
+          member,
+          status,
+          stats,
+          stops,
+          photos,
+          hasRoute: ordered.length > 0,
+        };
+      }),
+    [pointsByEmployee, statuses, team],
+  );
+
+  const totalPoints = points.filter((point) =>
+    isWithinDailyRouteWindow(point.capturedAt),
+  ).length;
+  const totalTracked = team.filter((member) =>
+    (pointsByEmployee.get(member.profile.id) ?? []).some((point) =>
+      isWithinDailyRouteWindow(point.capturedAt),
+    ),
   ).length;
   const busy = refreshing || pointsLoading;
 
@@ -602,7 +1047,7 @@ export default function AdminRoutesScreen() {
     <Screen refreshing={busy} onRefresh={onRefresh}>
       <AdminHeader
         title="Recorridos"
-        subtitle="Un mapa independiente por trabajador y día, con la ruta completa registrada en segundo plano, horarios, distancia y fotos."
+        subtitle={`Un mapa independiente por trabajador y día. El trayecto se registra solo de ${DAILY_ROUTE_WINDOW_LABEL} (hora local), con distancia, horarios y fotos.`}
         onRefresh={() => void onRefresh()}
       />
 
@@ -682,6 +1127,71 @@ export default function AdminRoutesScreen() {
         />
       </View>
 
+      {team.length > 0 ? (
+        <Card style={styles.teamSummaryCard}>
+          <View style={styles.teamSummaryHeader}>
+            <View style={styles.flex}>
+              <Text style={styles.teamSummaryTitle}>Resumen por trabajador</Text>
+              <Text style={styles.teamSummarySubtitle}>
+                {formatDayLabel(selectedDay)} · {formatDayLong(selectedDay)} · solo{' '}
+                {DAILY_ROUTE_WINDOW_LABEL}
+              </Text>
+            </View>
+          </View>
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.teamSummaryScroll}
+          >
+            {routeSummaries.map(({ member, status, stats, stops, photos, hasRoute }) => {
+              const active = Boolean(status?.active);
+              return (
+                <View key={member.profile.id} style={styles.teamSummaryRow}>
+                  <View style={styles.teamSummaryIdentity}>
+                    <Avatar
+                      name={member.profile.fullName}
+                      size={30}
+                      status={active ? 'online' : 'offline'}
+                    />
+                    <View style={styles.flex}>
+                      <Text style={styles.teamSummaryName} numberOfLines={1}>
+                        {member.profile.fullName}
+                      </Text>
+                      <Text style={styles.teamSummaryUser} numberOfLines={1}>
+                        {active ? 'Rastreando' : 'Sin rastreo'} · {photos} foto
+                        {photos === 1 ? '' : 's'}
+                      </Text>
+                    </View>
+                  </View>
+                  <View style={styles.teamSummaryMetrics}>
+                    <View style={styles.teamSummaryMetric}>
+                      <Text style={styles.teamSummaryValue}>
+                        {hasRoute ? formatDistance(stats.distanceMeters) : '—'}
+                      </Text>
+                      <Text style={styles.teamSummaryLabel}>Distancia</Text>
+                    </View>
+                    <View style={styles.teamSummaryMetric}>
+                      <Text style={styles.teamSummaryValue}>
+                        {hasRoute ? formatDuration(stats.durationMs) : '—'}
+                      </Text>
+                      <Text style={styles.teamSummaryLabel}>Duración</Text>
+                    </View>
+                    <View style={styles.teamSummaryMetric}>
+                      <Text style={styles.teamSummaryValue}>{stops}</Text>
+                      <Text style={styles.teamSummaryLabel}>Paradas</Text>
+                    </View>
+                    <View style={styles.teamSummaryMetric}>
+                      <Text style={styles.teamSummaryValue}>{stats.pointCount}</Text>
+                      <Text style={styles.teamSummaryLabel}>Puntos</Text>
+                    </View>
+                  </View>
+                </View>
+              );
+            })}
+          </ScrollView>
+        </Card>
+      ) : null}
+
       {pointsLoading && points.length === 0 ? (
         <View style={styles.loadingRow}>
           <ActivityIndicator size="small" color={colors.primary} />
@@ -719,24 +1229,36 @@ export default function AdminRoutesScreen() {
         </Card>
       ) : (
         <View style={[styles.cards, wide && styles.cardsWide]}>
-          {team.map((member) => {
-            const status = statusFor(member);
-            const memberPoints = pointsByEmployee.get(member.profile.id) ?? [];
-            return (
-              <View
-                key={`${member.profile.id}-${dayKey}`}
-                style={wide ? styles.cellWide : undefined}
-              >
-                <WorkerRouteCard
-                  member={member}
-                  points={memberPoints}
-                  status={status}
-                  photoByCheckinId={photoByCheckinId}
-                  wide={wide}
-                />
-              </View>
-            );
-          })}
+          {(() => {
+            let mountedMaps = 0;
+            return team.map((member) => {
+              const status = statusFor(member);
+              const memberPoints = pointsByEmployee.get(member.profile.id) ?? [];
+              const memberPrevPoints =
+                previousPointsByEmployee.get(member.profile.id) ?? [];
+              const hasPoints = memberPoints.length > 0;
+              const autoMountMap = hasPoints && mountedMaps < MAX_AUTO_MOUNTED_MAPS;
+              if (autoMountMap) mountedMaps += 1;
+              return (
+                <View
+                  key={member.profile.id}
+                  style={wide ? styles.cellWide : undefined}
+                >
+                  <WorkerRouteCard
+                    member={member}
+                    points={memberPoints}
+                    previousPoints={memberPrevPoints}
+                    day={selectedDay}
+                    status={status}
+                    photoByCheckinId={photoByCheckinId}
+                    wide={wide}
+                    generatedBy={profile?.fullName ?? null}
+                    autoMountMap={autoMountMap}
+                  />
+                </View>
+              );
+            });
+          })()}
         </View>
       )}
 
@@ -792,6 +1314,76 @@ const styles = StyleSheet.create({
     flexBasis: '47%',
     flexGrow: 1,
     minWidth: 140,
+  },
+  teamSummaryCard: {
+    gap: spacing.sm,
+    marginBottom: spacing.lg,
+    padding: spacing.md,
+  },
+  teamSummaryHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+  },
+  teamSummaryTitle: {
+    color: colors.text,
+    fontSize: typography.small,
+    fontWeight: '800',
+  },
+  teamSummarySubtitle: {
+    color: colors.muted,
+    fontSize: typography.tiny,
+    marginTop: 1,
+    textTransform: 'capitalize',
+  },
+  teamSummaryScroll: {
+    gap: spacing.sm,
+    paddingBottom: 2,
+  },
+  teamSummaryRow: {
+    width: 230,
+    gap: spacing.sm,
+    padding: spacing.sm,
+    borderRadius: radius.md,
+    backgroundColor: 'rgba(4, 10, 20, 0.46)',
+    borderWidth: 1,
+    borderColor: hud.lineSoft,
+  },
+  teamSummaryIdentity: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+  },
+  teamSummaryName: {
+    color: colors.text,
+    fontSize: typography.tiny,
+    fontWeight: '800',
+  },
+  teamSummaryUser: {
+    color: colors.muted,
+    fontSize: 10,
+    marginTop: 1,
+  },
+  teamSummaryMetrics: {
+    flexDirection: 'row',
+    gap: 4,
+  },
+  teamSummaryMetric: {
+    flex: 1,
+    alignItems: 'center',
+    gap: 1,
+  },
+  teamSummaryValue: {
+    color: colors.text,
+    fontSize: 11,
+    fontWeight: '800',
+    fontVariant: ['tabular-nums'],
+  },
+  teamSummaryLabel: {
+    color: colors.muted,
+    fontSize: 8,
+    fontWeight: '700',
+    textTransform: 'uppercase',
   },
   loadingRow: {
     flexDirection: 'row',
@@ -1071,5 +1663,158 @@ const styles = StyleSheet.create({
   workerFoot: {
     paddingHorizontal: spacing.lg,
     paddingVertical: spacing.md,
+  },
+  insightBlock: {
+    gap: spacing.sm,
+    paddingHorizontal: spacing.lg,
+    paddingVertical: spacing.md,
+    borderTopWidth: 1,
+    borderTopColor: hud.hairline,
+    backgroundColor: 'rgba(4, 10, 20, 0.32)',
+  },
+  insightHeading: {
+    color: colors.cyan,
+    fontSize: 9.5,
+    fontWeight: '900',
+    letterSpacing: 0.8,
+    textTransform: 'uppercase',
+  },
+  insightEmpty: {
+    color: colors.muted,
+    fontSize: typography.tiny,
+    lineHeight: 16,
+  },
+  compareRow: {
+    flexDirection: 'row',
+    gap: spacing.xs,
+  },
+  compareItem: {
+    flex: 1,
+    alignItems: 'center',
+    gap: 2,
+    paddingVertical: 6,
+    paddingHorizontal: 4,
+    borderRadius: radius.md,
+    backgroundColor: 'rgba(8, 19, 35, 0.78)',
+    borderWidth: 1,
+    borderColor: hud.lineSoft,
+  },
+  compareLabel: {
+    color: colors.muted,
+    fontSize: 8.5,
+    fontWeight: '800',
+    textTransform: 'uppercase',
+    letterSpacing: 0.4,
+  },
+  compareValue: {
+    color: colors.text,
+    fontSize: typography.small,
+    fontWeight: '800',
+    fontVariant: ['tabular-nums'],
+  },
+  compareDelta: {
+    fontSize: 9.5,
+    fontWeight: '800',
+  },
+  stopRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+  },
+  stopIndex: {
+    width: 24,
+    height: 24,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.infoSoft,
+    borderWidth: 1,
+    borderColor: 'rgba(77, 184, 255, 0.3)',
+  },
+  stopIndexText: {
+    color: colors.info,
+    fontSize: 10.5,
+    fontWeight: '900',
+  },
+  stopTitle: {
+    color: colors.text,
+    fontSize: typography.tiny,
+    fontWeight: '800',
+    fontVariant: ['tabular-nums'],
+  },
+  stopMeta: {
+    color: colors.muted,
+    fontSize: 10,
+    marginTop: 1,
+  },
+  timelineRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: spacing.sm,
+    paddingVertical: 2,
+  },
+  timelineDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 4,
+    marginTop: 5,
+  },
+  timelineTime: {
+    width: 52,
+    color: colors.cyan,
+    fontSize: 10.5,
+    fontWeight: '800',
+    fontVariant: ['tabular-nums'],
+    marginTop: 1,
+  },
+  timelineTitle: {
+    color: colors.text,
+    fontSize: typography.tiny,
+    fontWeight: '700',
+  },
+  timelineDetail: {
+    color: colors.muted,
+    fontSize: 10,
+    lineHeight: 14,
+    marginTop: 1,
+  },
+  exportBlock: {
+    gap: spacing.sm,
+    paddingHorizontal: spacing.lg,
+    paddingVertical: spacing.md,
+    borderTopWidth: 1,
+    borderTopColor: hud.hairline,
+    backgroundColor: 'rgba(4, 10, 20, 0.45)',
+  },
+  exportTextWrap: {
+    gap: 2,
+  },
+  exportTitle: {
+    color: colors.textSoft,
+    fontSize: typography.tiny,
+    fontWeight: '800',
+  },
+  exportMeta: {
+    color: colors.muted,
+    fontSize: 10.5,
+    lineHeight: 15,
+  },
+  exportActions: {
+    flexDirection: 'row',
+    gap: spacing.sm,
+  },
+  exportButton: {
+    flex: 1,
+    minHeight: 36,
+  },
+  exportNotice: {
+    color: colors.primary,
+    fontSize: 10.5,
+    lineHeight: 15,
+  },
+  exportError: {
+    color: colors.danger,
+    fontSize: 10.5,
+    lineHeight: 15,
   },
 });

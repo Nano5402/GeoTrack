@@ -35,7 +35,8 @@ const FEATURES: { icon: IconName; title: string; description: string }[] = [
   {
     icon: 'git-commit-outline',
     title: 'Recorrido diario',
-    description: 'Rastreo continuo en segundo plano con un mapa por trabajador y día.',
+    description:
+      'Rastreo en segundo plano de 7:30 a. m. a 4:45 p. m. con un mapa por trabajador y día.',
   },
 ];
 
@@ -289,7 +290,7 @@ export default function LoginScreen() {
 
                 <Text style={styles.footerLeft}>
                   Las cuentas las crea tu supervisor. GeoTrack comparte tu ubicación al
-                  enviar evidencias y mientras el recorrido diario está activo.
+                  enviar evidencias y durante el recorrido diario (7:30 a. m. a 4:45 p. m.).
                 </Text>
               </View>
 
@@ -330,7 +331,7 @@ export default function LoginScreen() {
 
               <Text style={styles.footer}>
                 Las cuentas las crea tu supervisor. GeoTrack comparte tu ubicación al
-                enviar evidencias y mientras el recorrido diario está activo.
+                enviar evidencias y durante el recorrido diario (7:30 a. m. a 4:45 p. m.).
               </Text>
             </>
           )}

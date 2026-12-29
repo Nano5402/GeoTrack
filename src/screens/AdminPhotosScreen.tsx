@@ -1,8 +1,9 @@
 import { Ionicons } from '@expo/vector-icons';
 import { Image } from 'expo-image';
 import { router, useLocalSearchParams } from 'expo-router';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
+  ActivityIndicator,
   Pressable,
   StyleSheet,
   Text,
@@ -19,11 +20,18 @@ import { Screen } from '@/components/Screen';
 import { Badge, Button, Card, Chip, EmptyState, Field, HudLabel, StatTile } from '@/components/ui';
 import { useApp } from '@/hooks/useApp';
 import {
+  formatComplianceRouteDuration,
+  getPerformanceRangeBounds,
+} from '@/lib/compliance';
+import { demoFetchLocationPoints } from '@/lib/demo';
+import { exportDocument } from '@/lib/document-export';
+import {
   formatAccuracy,
   formatCoords,
   formatDateTime,
   formatRelative,
 } from '@/lib/geo';
+import type { ExportFormat, ExportOutcome } from '@/lib/history-report';
 import {
   DATE_RANGE_OPTIONS,
   computeCheckinMetrics,
@@ -34,8 +42,26 @@ import {
   matchesCheckinSearch,
   type DateRangePreset,
 } from '@/lib/metrics';
-import type { Checkin } from '@/lib/types';
+import {
+  buildPerformanceCsv,
+  buildPerformanceHtml,
+  buildPerformanceReport,
+  performanceFilename,
+} from '@/lib/performance-report';
+import { formatDistance } from '@/lib/routes';
+import { fetchRoutePointsRange } from '@/lib/supabase';
+import type { Checkin, LocationPoint } from '@/lib/types';
 import { colors, radius, spacing, typography } from '@/theme';
+
+function outcomeMessage(outcome: ExportOutcome): string {
+  if (outcome === 'print') {
+    return 'Se abrió la ventana de impresión: elige «Guardar como PDF».';
+  }
+  if (outcome === 'downloaded') {
+    return 'Descarga iniciada en tu navegador.';
+  }
+  return 'Archivo generado. Elige dónde guardarlo o compartirlo.';
+}
 
 type Owner = {
   id: string;
@@ -50,7 +76,7 @@ type ExportSelection = {
 };
 
 export default function AdminPhotosScreen() {
-  const { checkins, team, users, refreshing, refresh } = useApp();
+  const { checkins, team, users, mode, profile, refreshing, refresh } = useApp();
   const { width } = useWindowDimensions();
   const params = useLocalSearchParams<{ employeeId?: string }>();
   const [filterId, setFilterId] = useState<string>('all');
@@ -59,6 +85,14 @@ export default function AdminPhotosScreen() {
   const [exportSelection, setExportSelection] = useState<ExportSelection | null>(
     null,
   );
+  const [routePoints, setRoutePoints] = useState<LocationPoint[]>([]);
+  const [pointsLoading, setPointsLoading] = useState(false);
+  const [pointsWarning, setPointsWarning] = useState<string | null>(null);
+  const [pointsReloadKey, setPointsReloadKey] = useState(0);
+  const [performanceExporting, setPerformanceExporting] =
+    useState<ExportFormat | null>(null);
+  const [performanceNotice, setPerformanceNotice] = useState<string | null>(null);
+  const [performanceError, setPerformanceError] = useState<string | null>(null);
 
   const owners = useMemo<Owner[]>(() => {
     const map = new Map<string, Owner>();
@@ -224,8 +258,122 @@ export default function AdminPhotosScreen() {
     query.trim().length > 0 ||
     activeFilterId !== 'all';
 
+  const performanceRange = useMemo(() => getPerformanceRangeBounds(range), [range]);
+
+  // Los puntos GPS del rango se cargan aparte porque el contexto solo guarda
+  // los envíos con foto; así el cumplimiento del rastreo cubre todo el día.
+  useEffect(() => {
+    if (mode !== 'remote' && mode !== 'demo') return;
+    let cancelled = false;
+    (async () => {
+      setPointsLoading(true);
+      setPointsWarning(null);
+      try {
+        const next =
+          mode === 'demo'
+            ? await demoFetchLocationPoints(
+                performanceRange.fromIso,
+                performanceRange.toIso,
+              )
+            : await fetchRoutePointsRange(
+                performanceRange.fromIso,
+                performanceRange.toIso,
+              );
+        if (cancelled) return;
+        setRoutePoints(next);
+      } catch (error) {
+        if (cancelled) return;
+        setRoutePoints([]);
+        setPointsWarning(
+          error instanceof Error
+            ? error.message
+            : 'No se pudieron cargar los recorridos del rango.',
+        );
+      } finally {
+        if (!cancelled) setPointsLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [mode, performanceRange.fromIso, performanceRange.toIso, pointsReloadKey]);
+
+  const performanceReport = useMemo(() => {
+    const perfWorkers =
+      activeFilterId === 'all'
+        ? owners.map((owner) => ({
+            id: owner.id,
+            name: owner.name,
+            username: owner.username,
+          }))
+        : selectedOwner
+          ? [
+              {
+                id: selectedOwner.id,
+                name: selectedOwner.name,
+                username: selectedOwner.username,
+              },
+            ]
+          : [];
+    const perfCheckins =
+      activeFilterId === 'all'
+        ? checkins
+        : checkins.filter((checkin) => checkin.employeeId === activeFilterId);
+    const perfPoints =
+      activeFilterId === 'all'
+        ? routePoints
+        : routePoints.filter((point) => point.employeeId === activeFilterId);
+    return buildPerformanceReport({
+      checkins: perfCheckins,
+      points: perfPoints,
+      workers: perfWorkers,
+      range: performanceRange,
+      scope: activeFilterId === 'all' ? 'team' : 'worker',
+      generatedBy: profile?.fullName ?? null,
+    });
+  }, [
+    activeFilterId,
+    checkins,
+    owners,
+    performanceRange,
+    profile?.fullName,
+    routePoints,
+    selectedOwner,
+  ]);
+
+  const runPerformanceExport = async (format: ExportFormat) => {
+    if (performanceExporting) return;
+    setPerformanceExporting(format);
+    setPerformanceNotice(null);
+    setPerformanceError(null);
+    try {
+      const outcome = await exportDocument(
+        {
+          filename: performanceFilename(performanceReport, format),
+          csv: buildPerformanceCsv(performanceReport),
+          html: buildPerformanceHtml(performanceReport),
+        },
+        format,
+      );
+      setPerformanceNotice(outcomeMessage(outcome));
+    } catch (error) {
+      setPerformanceError(
+        error instanceof Error
+          ? error.message
+          : 'No se pudo exportar el reporte de desempeño.',
+      );
+    } finally {
+      setPerformanceExporting(null);
+    }
+  };
+
+  const onRefresh = async () => {
+    setPointsReloadKey((value) => value + 1);
+    await refresh();
+  };
+
   return (
-    <Screen refreshing={refreshing} onRefresh={refresh}>
+    <Screen refreshing={refreshing || pointsLoading} onRefresh={onRefresh}>
       <AdminHeader
         title="Panel y fotos"
         subtitle="Indicadores del equipo, filtros por fecha, persona y búsqueda. Toca una foto para ver el detalle o eliminarla. Cada persona guarda sus fotos en su carpeta privada de Storage."
@@ -472,6 +620,192 @@ export default function AdminPhotosScreen() {
           variant="secondary"
           onPress={openTeamExport}
         />
+      </Card>
+
+      {/* Desempeño y cumplimiento */}
+      <View style={styles.sectionHeader}>
+        <HudLabel label="Desempeño y cumplimiento" color={colors.primary} />
+        <Text style={styles.sectionMeta}>
+          {performanceRange.label}
+          {selectedOwner ? ` · ${selectedOwner.name}` : ' · Todo el equipo'}
+        </Text>
+      </View>
+      <View style={styles.statsRow}>
+        <StatTile
+          label="Puntualidad"
+          value={formatPercent(performanceReport.metrics.punctualityRate)}
+          icon="timer-outline"
+          tone={
+            performanceReport.metrics.punctualityRate === null
+              ? colors.cyan
+              : performanceReport.metrics.punctualityRate >= 80
+                ? colors.primary
+                : colors.warning
+          }
+          hint={`${performanceReport.metrics.onTime} a tiempo · ${performanceReport.metrics.late} fuera de plazo`}
+        />
+        <StatTile
+          label="Cumplimiento rastreo"
+          value={formatPercent(performanceReport.metrics.trackingComplianceRate)}
+          icon="navigate-outline"
+          tone={
+            performanceReport.metrics.trackingComplianceRate === null
+              ? colors.cyan
+              : performanceReport.metrics.trackingComplianceRate >= 80
+                ? colors.primary
+                : colors.warning
+          }
+          hint={`${performanceReport.metrics.totalTrackedDays} de ${performanceReport.metrics.totalEligibleDays} días con recorrido`}
+        />
+      </View>
+      <View style={styles.statsRow}>
+        <StatTile
+          label="Tiempo medio en ruta"
+          value={formatComplianceRouteDuration(
+            performanceReport.metrics.averageRouteDurationMs,
+          )}
+          icon="speedometer-outline"
+          tone={colors.electric}
+          hint={`${performanceReport.metrics.totalStops} parada${performanceReport.metrics.totalStops === 1 ? '' : 's'} · horario 7:30–4:45`}
+        />
+        <StatTile
+          label="Tiempo total en ruta"
+          value={formatComplianceRouteDuration(
+            performanceReport.metrics.totalRouteDurationMs,
+          )}
+          icon="git-commit-outline"
+          tone={colors.info}
+          hint={`${formatDistance(
+            performanceReport.metrics.totalDistanceMeters,
+          )} recorridos en el periodo`}
+        />
+      </View>
+
+      <Card style={styles.performanceCard}>
+        <View style={styles.activityHeader}>
+          <View style={[styles.activityIcon, { backgroundColor: colors.primarySoft }]}>
+            <Ionicons name="pulse-outline" size={17} color={colors.primary} />
+          </View>
+          <View style={styles.flex}>
+            <Text style={styles.activityTitle}>Cumplimiento por trabajador</Text>
+            <Text style={styles.activitySubtitle}>
+              {performanceRange.label} · rastreo dentro del horario 7:30–4:45
+            </Text>
+          </View>
+          {pointsLoading ? (
+            <ActivityIndicator size="small" color={colors.primary} />
+          ) : null}
+        </View>
+
+        {pointsWarning ? (
+          <View style={styles.performanceWarning}>
+            <Ionicons name="warning-outline" size={14} color={colors.warning} />
+            <Text style={styles.performanceWarningText}>
+              Sin puntos GPS del rango: {pointsWarning} Los indicadores de rastreo
+              pueden quedar incompletos.
+            </Text>
+          </View>
+        ) : null}
+
+        {performanceReport.metrics.workers.length === 0 ? (
+          <Text style={styles.activityEmpty}>
+            No hay trabajadores con actividad en este periodo.
+          </Text>
+        ) : (
+          <View style={styles.performanceList}>
+            {performanceReport.metrics.workers.slice(0, 8).map((worker) => (
+              <View key={worker.id} style={styles.performanceRow}>
+                <View style={styles.performanceTop}>
+                  <Text style={styles.activityName} numberOfLines={1}>
+                    {worker.name}
+                  </Text>
+                  <Text style={styles.performanceDays}>
+                    {worker.trackedDays}/{worker.eligibleDays} días
+                  </Text>
+                </View>
+                <View style={styles.performanceMetaRow}>
+                  <Text style={styles.activityMeta}>
+                    Puntualidad{' '}
+                    <Text style={styles.performanceStrong}>
+                      {formatPercent(worker.onTimeRate)}
+                    </Text>
+                  </Text>
+                  <Text style={styles.activityMeta}>
+                    Rastreo{' '}
+                    <Text
+                      style={[
+                        styles.performanceStrong,
+                        worker.trackingComplianceRate !== null &&
+                        worker.trackingComplianceRate < 80 && {
+                          color: colors.warning,
+                        },
+                      ]}
+                    >
+                      {formatPercent(worker.trackingComplianceRate)}
+                    </Text>
+                  </Text>
+                  <Text style={styles.activityMeta}>
+                    En ruta{' '}
+                    <Text style={styles.performanceStrong}>
+                      {formatComplianceRouteDuration(worker.avgRouteDurationMs)}
+                    </Text>
+                  </Text>
+                  <Text style={styles.activityMeta}>
+                    Paradas{' '}
+                    <Text style={styles.performanceStrong}>{worker.totalStops}</Text>
+                  </Text>
+                </View>
+              </View>
+            ))}
+            {performanceReport.metrics.workers.length > 8 ? (
+              <Text style={styles.activityEmpty}>
+                Y {performanceReport.metrics.workers.length - 8} trabajador
+                {performanceReport.metrics.workers.length - 8 === 1 ? '' : 'es'} más
+                en la exportación.
+              </Text>
+            ) : null}
+          </View>
+        )}
+
+        <View style={styles.performanceExport}>
+          <View style={styles.exportText}>
+            <Text style={styles.exportTitle} numberOfLines={1}>
+              Reporte de desempeño ·{' '}
+              {selectedOwner ? selectedOwner.name : 'Todo el equipo'}
+            </Text>
+            <Text style={styles.exportSubtitle}>
+              Puntualidad, cumplimiento del rastreo, tiempo en ruta y detalle diario
+              ({performanceRange.fromLabel} — {performanceRange.toLabel}). Cambia el
+              filtro de persona para exportar por trabajador. Sin fotografías.
+            </Text>
+          </View>
+          <View style={styles.exportActions}>
+            <Button
+              label="CSV"
+              icon="document-text-outline"
+              variant="secondary"
+              loading={performanceExporting === 'csv'}
+              disabled={performanceExporting !== null || pointsLoading}
+              onPress={() => void runPerformanceExport('csv')}
+              style={styles.exportButton}
+            />
+            <Button
+              label="PDF"
+              icon="download-outline"
+              variant="secondary"
+              loading={performanceExporting === 'pdf'}
+              disabled={performanceExporting !== null || pointsLoading}
+              onPress={() => void runPerformanceExport('pdf')}
+              style={styles.exportButton}
+            />
+          </View>
+          {performanceNotice ? (
+            <Text style={styles.performanceNotice}>{performanceNotice}</Text>
+          ) : null}
+          {performanceError ? (
+            <Text style={styles.performanceError}>{performanceError}</Text>
+          ) : null}
+        </View>
       </Card>
 
       {filtered.length === 0 ? (
@@ -721,6 +1055,81 @@ const styles = StyleSheet.create({
     gap: spacing.md,
     padding: spacing.md,
     marginBottom: spacing.md,
+  },
+  performanceCard: {
+    gap: spacing.md,
+    padding: spacing.md,
+    marginBottom: spacing.lg,
+  },
+  performanceWarning: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: spacing.xs,
+    padding: spacing.sm,
+    borderRadius: radius.md,
+    backgroundColor: colors.warningSoft,
+    borderWidth: 1,
+    borderColor: 'rgba(251, 191, 36, 0.22)',
+  },
+  performanceWarningText: {
+    flex: 1,
+    color: colors.textSoft,
+    fontSize: 10.5,
+    lineHeight: 15,
+  },
+  performanceList: {
+    gap: spacing.md,
+  },
+  performanceRow: {
+    gap: 5,
+    paddingBottom: spacing.sm,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: colors.borderSoft,
+  },
+  performanceTop: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+  },
+  performanceDays: {
+    color: colors.cyan,
+    fontSize: 10.5,
+    fontWeight: '800',
+    fontVariant: ['tabular-nums'],
+  },
+  performanceMetaRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: spacing.md,
+  },
+  performanceStrong: {
+    color: colors.text,
+    fontWeight: '800',
+  },
+  performanceExport: {
+    gap: spacing.sm,
+    paddingTop: spacing.sm,
+    borderTopWidth: 1,
+    borderTopColor: colors.borderSoft,
+  },
+  exportActions: {
+    flexDirection: 'row',
+    gap: spacing.sm,
+  },
+  exportButton: {
+    flex: 1,
+    minHeight: 38,
+  },
+  performanceNotice: {
+    color: colors.primary,
+    fontSize: 10.5,
+    lineHeight: 15,
+  },
+  performanceError: {
+    color: colors.danger,
+    fontSize: 10.5,
+    lineHeight: 15,
   },
   exportInfo: {
     flexDirection: 'row',

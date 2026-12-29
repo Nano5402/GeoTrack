@@ -31,11 +31,13 @@ import {
   formatAccuracy,
   formatCoords,
   formatDue,
+  formatRelative,
   formatToday,
   greeting,
   isPastDue,
   isToday,
 } from '@/lib/geo';
+import { buildWorkerDaySummary } from '@/lib/workday';
 import { colors, gradients, hud, radius, spacing, typography } from '@/theme';
 
 export default function HomeScreen() {
@@ -49,6 +51,7 @@ export default function HomeScreen() {
     pendingCheckins,
     pendingCount,
     syncPending,
+    tracking,
     refreshRouteTracking,
   } = useApp();
   const [syncingPending, setSyncingPending] = useState(false);
@@ -61,6 +64,26 @@ export default function HomeScreen() {
   const todayCheckins = checkins.filter((checkin) => isToday(checkin.createdAt));
   const lastCheckin = checkins[0];
   const firstName = profile?.fullName.split(' ')[0] ?? '';
+  const workerCheckins = profile
+    ? checkins.filter((checkin) => checkin.employeeId === profile.id)
+    : checkins;
+  const workerRequests = profile
+    ? requests.filter((request) => request.employeeId === profile.id)
+    : requests;
+  const daySummary = buildWorkerDaySummary({
+    checkins: workerCheckins,
+    requests: workerRequests,
+    tracking,
+  });
+  const workday = daySummary.workday;
+  const workdayTone =
+    workday.tone === 'success'
+      ? colors.primary
+      : workday.tone === 'warning'
+        ? colors.warning
+        : workday.tone === 'info'
+          ? colors.info
+          : colors.muted;
 
   const onRefresh = async () => {
     await Promise.all([refresh(), refreshLocation(), refreshRouteTracking()]);
@@ -116,6 +139,95 @@ export default function HomeScreen() {
           <Avatar name={profile?.fullName ?? 'GeoTrack'} size={48} status="online" />
         </Pressable>
       </View>
+
+      <Card style={[styles.dayCard, { borderColor: `${workdayTone}55` }]}>
+        <View pointerEvents="none" style={[styles.dayRail, { backgroundColor: workdayTone }]} />
+        <View style={styles.dayHeader}>
+          <View style={styles.flex}>
+            <HudLabel label="Jornada de hoy" color={workdayTone} />
+            <Text style={[styles.dayTitle, { color: workday.inWindow ? colors.text : workdayTone }]}>
+              {workday.label}
+            </Text>
+          </View>
+          <Badge
+            label={
+              workday.phase === 'before'
+                ? 'Aún no abre'
+                : workday.phase === 'open'
+                  ? 'En horario'
+                  : workday.phase === 'closing'
+                    ? 'Cierre próximo'
+                    : 'Finalizada'
+            }
+            tone={
+              workday.tone === 'success'
+                ? 'success'
+                : workday.tone === 'warning'
+                  ? 'warning'
+                  : workday.tone === 'info'
+                    ? 'info'
+                    : 'neutral'
+            }
+            icon={
+              workday.inWindow
+                ? workday.active
+                  ? 'navigate'
+                  : 'pause-outline'
+                : 'moon-outline'
+            }
+          />
+        </View>
+        <Text style={styles.dayDetail}>{workday.detail}</Text>
+        <View style={styles.dayStats}>
+          <View style={styles.dayStat}>
+            <Text style={styles.dayStatValue}>{daySummary.checkinsToday}</Text>
+            <Text style={styles.dayStatLabel}>Envíos hoy</Text>
+          </View>
+          <View style={styles.dayStatDivider} />
+          <View style={styles.dayStat}>
+            <Text style={styles.dayStatValue}>{daySummary.photosInWindow}</Text>
+            <Text style={styles.dayStatLabel}>Fotos en horario</Text>
+          </View>
+          <View style={styles.dayStatDivider} />
+          <View style={styles.dayStat}>
+            <Text
+              style={[
+                styles.dayStatValue,
+                daySummary.pendingRequests > 0 && { color: colors.warning },
+              ]}
+            >
+              {daySummary.pendingRequests}
+            </Text>
+            <Text style={styles.dayStatLabel}>Pendientes</Text>
+          </View>
+          <View style={styles.dayStatDivider} />
+          <View style={styles.dayStat}>
+            <Text style={styles.dayStatValue} numberOfLines={1}>
+              {daySummary.lastPointAt ? formatRelative(daySummary.lastPointAt) : '—'}
+            </Text>
+            <Text style={styles.dayStatLabel}>Último punto</Text>
+          </View>
+        </View>
+        {daySummary.overdueRequests > 0 ? (
+          <View style={styles.dayAlert}>
+            <Ionicons name="alert-circle-outline" size={15} color={colors.danger} />
+            <Text style={styles.dayAlertText}>
+              {daySummary.overdueRequests === 1
+                ? 'Tienes 1 solicitud vencida sin responder.'
+                : `Tienes ${daySummary.overdueRequests} solicitudes vencidas sin responder.`}
+            </Text>
+          </View>
+        ) : null}
+        {!workday.inWindow && workday.phase === 'closed' ? (
+          <View style={styles.dayAlert}>
+            <Ionicons name="information-circle-outline" size={15} color={colors.info} />
+            <Text style={[styles.dayAlertText, { color: colors.textSoft }]}>
+              Las fotos que envíes ahora se guardan como evidencia, pero no suman al
+              trayecto de hoy.
+            </Text>
+          </View>
+        ) : null}
+      </Card>
 
       <RouteTrackingCard />
 
@@ -487,6 +599,79 @@ export default function HomeScreen() {
 const styles = StyleSheet.create({
   flex: {
     flex: 1,
+  },
+  dayCard: {
+    gap: spacing.sm,
+    marginBottom: spacing.lg,
+    position: 'relative',
+    overflow: 'hidden',
+  },
+  dayRail: {
+    position: 'absolute',
+    left: 0,
+    top: 18,
+    bottom: 18,
+    width: 3,
+    borderTopRightRadius: 2,
+    borderBottomRightRadius: 2,
+  },
+  dayHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+  },
+  dayTitle: {
+    fontSize: typography.body,
+    fontWeight: '800',
+    marginTop: 2,
+  },
+  dayDetail: {
+    color: colors.textSoft,
+    fontSize: typography.small,
+    lineHeight: 19,
+  },
+  dayStats: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingVertical: spacing.sm,
+    paddingHorizontal: spacing.sm,
+    borderRadius: radius.md,
+    backgroundColor: 'rgba(4, 10, 20, 0.46)',
+    borderWidth: 1,
+    borderColor: hud.lineSoft,
+  },
+  dayStat: {
+    flex: 1,
+    alignItems: 'center',
+    gap: 2,
+  },
+  dayStatValue: {
+    color: colors.text,
+    fontSize: typography.body,
+    fontWeight: '800',
+    fontVariant: ['tabular-nums'],
+  },
+  dayStatLabel: {
+    color: colors.muted,
+    fontSize: 9.5,
+    fontWeight: '700',
+    textAlign: 'center',
+  },
+  dayStatDivider: {
+    width: StyleSheet.hairlineWidth,
+    alignSelf: 'stretch',
+    backgroundColor: hud.hairline,
+  },
+  dayAlert: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: spacing.xs,
+  },
+  dayAlertText: {
+    flex: 1,
+    color: colors.danger,
+    fontSize: typography.tiny,
+    lineHeight: 16,
   },
   header: {
     flexDirection: 'row',

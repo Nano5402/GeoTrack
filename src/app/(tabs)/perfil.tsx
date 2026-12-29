@@ -1,6 +1,7 @@
 import { Ionicons } from '@expo/vector-icons';
 import Constants from 'expo-constants';
-import { useCallback, useEffect, useState } from 'react';
+import { useFocusEffect } from 'expo-router';
+import { useCallback, useState } from 'react';
 import { Linking, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { ModalSheet } from '@/components/ModalSheet';
@@ -112,21 +113,23 @@ export default function ProfileScreen() {
     [canDiagnosePush, fetchPushLogs],
   );
 
-  useEffect(() => {
-    if (!canDiagnosePush) return;
-    let cancelled = false;
-    const initial = setTimeout(() => {
-      if (!cancelled) void loadPushLogs(true);
-    }, 0);
-    const timer = setInterval(() => {
-      if (!cancelled) void loadPushLogs(true);
-    }, 15_000);
-    return () => {
-      cancelled = true;
-      clearTimeout(initial);
-      clearInterval(timer);
-    };
-  }, [canDiagnosePush, loadPushLogs]);
+  useFocusEffect(
+    useCallback(() => {
+      if (!canDiagnosePush) return;
+      let cancelled = false;
+      const initial = setTimeout(() => {
+        if (!cancelled) void loadPushLogs(true);
+      }, 0);
+      const timer = setInterval(() => {
+        if (!cancelled) void loadPushLogs(true);
+      }, 15_000);
+      return () => {
+        cancelled = true;
+        clearTimeout(initial);
+        clearInterval(timer);
+      };
+    }, [canDiagnosePush, loadPushLogs]),
+  );
 
   const handleTestPush = async () => {
     if (testingPush) return;
@@ -629,8 +632,9 @@ export default function ProfileScreen() {
             <Ionicons name="shield-checkmark-outline" size={18} color={colors.primary} />
             <Text style={styles.privacyText}>
               GeoTrack solicita tu ubicación al abrir la app, al enviar evidencias y
-              mientras el recorrido diario está activo. La foto se almacena junto con la
-              hora, las coordenadas exactas y la precisión del GPS.
+              durante el recorrido diario (7:30 a. m. a 4:45 p. m., hora local). La foto
+              se almacena junto con la hora, las coordenadas exactas y la precisión del
+              GPS.
             </Text>
           </View>
 

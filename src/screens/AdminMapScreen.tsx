@@ -1,6 +1,6 @@
 import { Ionicons } from '@expo/vector-icons';
-import { router } from 'expo-router';
-import { useMemo, useState } from 'react';
+import { router, useFocusEffect } from 'expo-router';
+import { useCallback, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
   Pressable,
@@ -24,7 +24,9 @@ import {
   Badge,
   Button,
   Card,
+  Chip,
   EmptyState,
+  Field,
   HudCorners,
   IconButton,
   PhotoThumb,
@@ -36,6 +38,17 @@ import {
   trackingStatusLabel,
   trackingStatusTone,
 } from '@/lib/routes';
+import {
+  buildTeamAlerts,
+  countTeamByFilter,
+  filterAndSortTeam,
+  getMemberLastSignal,
+  isMemberSignalStale,
+  isMemberTrackingInactive,
+  TEAM_FILTERS,
+  type TeamAlert,
+  type TeamFilter,
+} from '@/lib/team-alerts';
 import type { MapMarker, TeamMember } from '@/lib/types';
 import { colors, hud, radius, spacing, typography } from '@/theme';
 
@@ -43,48 +56,94 @@ function firstName(name: string): string {
   return name.trim().split(/\s+/)[0] || 'Sin nombre';
 }
 
-function markerColor(member: TeamMember): string {
+function markerColor(member: TeamMember, now: Date): string {
   if (member.pendingRequests > 0) return colors.warning;
-  if (!member.lastCheckin) return colors.faint;
-  const ageMs = Date.now() - new Date(member.lastCheckin.createdAt).getTime();
-  return ageMs <= 24 * 60 * 60 * 1000 ? colors.primary : colors.info;
+  const signal = getMemberLastSignal(member);
+  if (!signal) return colors.faint;
+  if (isMemberTrackingInactive(member)) return colors.danger;
+  if (isMemberSignalStale(member, now)) return colors.warning;
+  return colors.primary;
+}
+
+function alertIcon(alert: TeamAlert) {
+  if (alert.kind === 'stale') return 'cloud-offline-outline' as const;
+  if (alert.kind === 'overdue') return 'hourglass-outline' as const;
+  return 'navigate-outline' as const;
 }
 
 export default function AdminMapScreen() {
-  const { team, refresh, refreshing } = useApp();
+  const { team, requests, refresh, refreshing } = useApp();
   const insets = useSafeAreaInsets();
   const { width } = useWindowDimensions();
   const wide = width >= 900;
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [filter, setFilter] = useState<TeamFilter>('all');
+  const [query, setQuery] = useState('');
   const [requestTarget, setRequestTarget] = useState<RequestTarget | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [fitSignal, setFitSignal] = useState(0);
+  const [clockTick, setClockTick] = useState(0);
+
+  useFocusEffect(
+    useCallback(() => {
+      const timer = setInterval(() => {
+        setClockTick((value) => value + 1);
+      }, 45_000);
+      return () => clearInterval(timer);
+    }, []),
+  );
+
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const now = useMemo(() => new Date(), [clockTick, team, requests]);
+  const sortedTeam = useMemo(
+    () => filterAndSortTeam(team, { filter: 'all', now }),
+    [now, team],
+  );
+  const filteredTeam = useMemo(
+    () => filterAndSortTeam(team, { filter, query, now }),
+    [filter, now, query, team],
+  );
+  const counts = useMemo(() => countTeamByFilter(team, now), [now, team]);
+  const alerts = useMemo(
+    () => buildTeamAlerts(team, requests, now),
+    [now, requests, team],
+  );
+  const inactiveCount = useMemo(
+    () => sortedTeam.filter(isMemberTrackingInactive).length,
+    [sortedTeam],
+  );
+  const activeCount = team.length - inactiveCount;
 
   const located = useMemo(
-    () => team.filter((member) => member.lastCheckin),
+    () => team.filter((member) => getMemberLastSignal(member)),
     [team],
   );
 
   const effectiveSelectedId =
     (selectedId && team.some((member) => member.profile.id === selectedId)
       ? selectedId
-      : located[0]?.profile.id ?? team[0]?.profile.id) ?? null;
+      : sortedTeam[0]?.profile.id ?? team[0]?.profile.id) ?? null;
 
-  const selectedMember =
-    team.find((member) => member.profile.id === effectiveSelectedId) ?? null;
+  const selectedMember = useMemo(
+    () => team.find((member) => member.profile.id === effectiveSelectedId) ?? null,
+    [effectiveSelectedId, team],
+  );
 
-  const markers: MapMarker[] = useMemo(
+  const markers = useMemo<MapMarker[]>(
     () =>
-      located.map((member) => ({
-        id: member.profile.id,
-        latitude: member.lastCheckin!.latitude,
-        longitude: member.lastCheckin!.longitude,
-        label: firstName(member.profile.fullName),
-        color: markerColor(member),
-        selected: member.profile.id === effectiveSelectedId,
-      })),
-    [effectiveSelectedId, located],
+      located.map((member) => {
+        const signal = getMemberLastSignal(member)!;
+        return {
+          id: member.profile.id,
+          latitude: signal.latitude,
+          longitude: signal.longitude,
+          label: firstName(member.profile.fullName),
+          color: markerColor(member, now),
+          selected: member.profile.id === effectiveSelectedId,
+        };
+      }),
+    [effectiveSelectedId, located, now],
   );
 
   const openRequest = (member: TeamMember) => {
@@ -99,64 +158,138 @@ export default function AdminMapScreen() {
     router.push(`/visita/${checkinId}`);
   };
 
+  const renderAlert = (alert: TeamAlert) => (
+    <Pressable
+      key={alert.id}
+      onPress={() => {
+        if (alert.memberId) setSelectedId(alert.memberId);
+      }}
+      style={({ pressed }) => [
+        styles.alertRow,
+        alert.severity === 'danger' && styles.alertRowDanger,
+        pressed && { opacity: 0.82 },
+      ]}
+      accessibilityRole="button"
+      accessibilityLabel={`${alert.title}. ${alert.detail}`}
+    >
+      <View
+        style={[
+          styles.alertIcon,
+          {
+            backgroundColor:
+              alert.severity === 'danger' ? colors.dangerSoft : colors.warningSoft,
+          },
+        ]}
+      >
+        <Ionicons
+          name={alertIcon(alert)}
+          size={15}
+          color={alert.severity === 'danger' ? colors.danger : colors.warning}
+        />
+      </View>
+      <View style={styles.flex}>
+        <Text style={styles.alertTitle} numberOfLines={1}>
+          {alert.title}
+        </Text>
+        <Text style={styles.alertDetail} numberOfLines={2}>
+          {alert.detail}
+        </Text>
+      </View>
+      <Ionicons name="chevron-forward" size={15} color={colors.faint} />
+    </Pressable>
+  );
+
   const renderMemberRow = (member: TeamMember) => {
     const active = member.profile.id === effectiveSelectedId;
-    const last = member.lastCheckin;
+    const signal = getMemberLastSignal(member);
+    const inactive = isMemberTrackingInactive(member);
     return (
-      <Pressable
+      <View
         key={member.profile.id}
-        onPress={() => setSelectedId(member.profile.id)}
-        style={({ pressed }) => [
-          styles.wideRow,
-          active && styles.wideRowActive,
-          pressed && { opacity: 0.8 },
-        ]}
-        accessibilityRole="button"
-        accessibilityLabel={`Ver a ${member.profile.fullName} en el mapa`}
+        style={[styles.wideRow, active && styles.wideRowActive]}
       >
-        <Avatar
-          name={member.profile.fullName}
-          size={38}
-          status={last ? 'online' : 'offline'}
-        />
-        <View style={styles.flex}>
-          <Text style={styles.wideName} numberOfLines={1}>
-            {member.profile.fullName}
-          </Text>
-          <Text style={styles.wideMeta} numberOfLines={1}>
-            {last
-              ? `${formatRelative(last.createdAt)} · ${formatAccuracy(last.accuracyM)}`
-              : 'Sin ubicación registrada'}
-          </Text>
-        </View>
-        {member.pendingRequests > 0 ? (
-          <Badge label={String(member.pendingRequests)} tone="warning" />
-        ) : null}
+        <Pressable
+          onPress={() => setSelectedId(member.profile.id)}
+          style={({ pressed }) => [
+            styles.wideRowMain,
+            pressed && { opacity: 0.8 },
+          ]}
+          accessibilityRole="button"
+          accessibilityLabel={`Ver a ${member.profile.fullName} en el mapa`}
+        >
+          <Avatar
+            name={member.profile.fullName}
+            size={38}
+            status={inactive ? 'alert' : signal ? 'online' : 'offline'}
+          />
+          <View style={styles.flex}>
+            <Text style={styles.wideName} numberOfLines={1}>
+              {member.profile.fullName}
+            </Text>
+            <Text
+              style={[
+                styles.wideMeta,
+                inactive && { color: colors.warning },
+                !inactive && signal && isMemberSignalStale(member, now) && {
+                  color: colors.danger,
+                },
+              ]}
+              numberOfLines={1}
+            >
+              {inactive ? 'Sin rastreo' : 'Rastreando'} ·{' '}
+              {signal
+                ? `${formatRelative(signal.capturedAt)} · ${formatAccuracy(signal.accuracyM)}`
+                : 'sin señal GPS'}
+            </Text>
+          </View>
+          {member.pendingRequests > 0 ? (
+            <Badge label={String(member.pendingRequests)} tone="warning" />
+          ) : null}
+        </Pressable>
+        <Pressable
+          onPress={() => openRequest(member)}
+          hitSlop={6}
+          style={({ pressed }) => [
+            styles.rowRequest,
+            pressed && { opacity: 0.7 },
+          ]}
+          accessibilityRole="button"
+          accessibilityLabel={`Solicitar foto a ${member.profile.fullName}`}
+        >
+          <Ionicons name="camera-outline" size={16} color={colors.primary} />
+        </Pressable>
         <Ionicons
           name={active ? 'radio-button-on' : 'radio-button-off'}
           size={17}
           color={active ? colors.primary : colors.faint}
         />
-      </Pressable>
+      </View>
     );
   };
 
   const renderSelectedCard = (member: TeamMember) => {
+    const signal = getMemberLastSignal(member);
     const last = member.lastCheckin;
+    const inactive = isMemberTrackingInactive(member);
+    const stale = !inactive && isMemberSignalStale(member, now);
     return (
       <Card style={styles.selectedCard}>
         <HudCorners
           size={12}
           inset={-1}
           color={
-            member.trackingStatus?.active ? 'rgba(45, 240, 181, 0.4)' : hud.line
+            member.trackingStatus?.active
+              ? stale
+                ? 'rgba(248, 113, 113, 0.42)'
+                : 'rgba(45, 240, 181, 0.4)'
+              : hud.line
           }
         />
         <View style={styles.selectedTop}>
           <Avatar
             name={member.profile.fullName}
             size={46}
-            status={last ? 'online' : 'offline'}
+            status={inactive ? 'alert' : signal ? 'online' : 'offline'}
           />
           <View style={styles.flex}>
             <Text style={styles.selectedName} numberOfLines={1}>
@@ -178,14 +311,23 @@ export default function AdminMapScreen() {
         </View>
 
         <View style={styles.badgesRow}>
-          {last ? (
+          {signal ? (
             <Badge
-              label={`Último envío ${formatRelative(last.createdAt)}`}
-              tone="success"
+              label={`Última señal ${formatRelative(signal.capturedAt)}`}
+              tone={stale ? 'danger' : 'success'}
               icon="time-outline"
             />
           ) : (
-            <Badge label="Sin envíos" tone="neutral" />
+            <Badge label="Sin señal GPS" tone="neutral" icon="location-outline" />
+          )}
+          {last ? (
+            <Badge
+              label={`Última foto ${formatRelative(last.createdAt)}`}
+              tone="success"
+              icon="camera-outline"
+            />
+          ) : (
+            <Badge label="Sin fotos" tone="neutral" />
           )}
           {member.pendingRequests > 0 ? (
             <Badge
@@ -210,9 +352,7 @@ export default function AdminMapScreen() {
           <Badge
             label={trackingStatusLabel(member.trackingStatus)}
             tone={trackingStatusTone(member.trackingStatus)}
-            icon={
-              member.trackingStatus?.active ? 'navigate' : 'pause-outline'
-            }
+            icon={member.trackingStatus?.active ? 'navigate' : 'pause-outline'}
           />
         </View>
 
@@ -225,21 +365,35 @@ export default function AdminMapScreen() {
           </View>
         ) : null}
 
-        {last ? (
+        {stale ? (
+          <View style={styles.trackingAlert}>
+            <Ionicons name="cloud-offline-outline" size={15} color={colors.danger} />
+            <Text style={styles.trackingAlertText}>
+              El rastreo figura activo pero no hay señal reciente. Revisa batería,
+              permisos o conectividad del teléfono.
+            </Text>
+          </View>
+        ) : null}
+
+        {signal ? (
           <View style={styles.locationBox}>
             <Ionicons name="location" size={16} color={colors.primary} />
             <View style={styles.flex}>
               <Text style={styles.coords} numberOfLines={1}>
-                {formatCoords(last.latitude, last.longitude, 5)}
+                {formatCoords(signal.latitude, signal.longitude, 5)}
               </Text>
               <Text style={styles.metaText} numberOfLines={1}>
-                Precisión {formatAccuracy(last.accuracyM)} · Lat/Lng exactos
+                Precisión {formatAccuracy(signal.accuracyM)} ·{' '}
+                {signal.source === 'checkin'
+                  ? 'foto de evidencia'
+                  : 'punto GPS del recorrido'}{' '}
+                · {formatRelative(signal.capturedAt)}
               </Text>
             </View>
           </View>
         ) : (
           <Text style={styles.noLocationText}>
-            Esta persona aún no ha enviado ninguna ubicación con foto.
+            Esta persona aún no tiene señal GPS ni envíos con foto.
           </Text>
         )}
 
@@ -301,11 +455,46 @@ export default function AdminMapScreen() {
         <View style={styles.mapCount} pointerEvents="none">
           <View style={styles.mapCountDot} />
           <Text style={styles.mapCountText}>
-            {located.length} punto{located.length === 1 ? '' : 's'} · última ubicación
+            {markers.length} señal{markers.length === 1 ? '' : 'es'} · última ubicación
           </Text>
         </View>
       ) : null}
     </View>
+  );
+
+  const alertsBlock =
+    alerts.length > 0 ? (
+      <View style={styles.alertsWrap}>
+        <View style={styles.alertsHeader}>
+          <HudCorners size={9} inset={-1} color="rgba(255, 200, 87, 0.4)" />
+          <Ionicons name="notifications-outline" size={14} color={colors.warning} />
+          <Text style={styles.alertsTitle}>
+            Alertas del equipo · {alerts.length}
+          </Text>
+          <Text style={styles.alertsHint}>Toca para revisar</Text>
+        </View>
+        <View style={styles.alertsList}>
+          {alerts.slice(0, wide ? 3 : 2).map(renderAlert)}
+        </View>
+        {alerts.length > (wide ? 3 : 2) ? (
+          <Text style={styles.alertsMore}>
+            Y {alerts.length - (wide ? 3 : 2)} alerta
+            {alerts.length - (wide ? 3 : 2) === 1 ? '' : 's'} más en el panel.
+          </Text>
+        ) : null}
+      </View>
+    ) : null;
+
+  const teamList = (
+    <>
+      {filteredTeam.length === 0 ? (
+        <Text style={styles.emptyFilterText}>
+          Ningún trabajador coincide con el filtro o la búsqueda.
+        </Text>
+      ) : (
+        filteredTeam.map(renderMemberRow)
+      )}
+    </>
   );
 
   return (
@@ -319,7 +508,7 @@ export default function AdminMapScreen() {
       >
         <AdminHeader
           title="Mapa del equipo"
-          subtitle={`${located.length} de ${team.length} personas con ubicación · Arrastra el mapa y toca un punto para ver a la persona.`}
+          subtitle={`${activeCount} rastreando · ${inactiveCount} sin rastreo · ${located.length} de ${team.length} con señal. Los inactivos aparecen primero.`}
           onRefresh={() => void refresh()}
         />
 
@@ -343,6 +532,62 @@ export default function AdminMapScreen() {
               tone={colors.muted}
             />
           </View>
+        ) : null}
+
+        {alertsBlock}
+
+        {team.length > 0 ? (
+          <>
+            <View style={styles.searchRow}>
+              <View style={styles.flex}>
+                <Field
+                  icon="search-outline"
+                  placeholder="Buscar trabajador, usuario o teléfono…"
+                  value={query}
+                  onChangeText={setQuery}
+                  autoCorrect={false}
+                  autoCapitalize="none"
+                  returnKeyType="search"
+                  right={
+                    query ? (
+                      <Pressable
+                        onPress={() => setQuery('')}
+                        hitSlop={8}
+                        accessibilityRole="button"
+                        accessibilityLabel="Limpiar búsqueda"
+                      >
+                        <Ionicons name="close-circle" size={18} color={colors.faint} />
+                      </Pressable>
+                    ) : undefined
+                  }
+                />
+              </View>
+            </View>
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              contentContainerStyle={styles.filterChips}
+            >
+              {TEAM_FILTERS.map((item) => (
+                <Chip
+                  key={item.id}
+                  label={
+                    item.id === 'stale'
+                      ? `Sin señal (${counts.stale})`
+                      : item.id === 'pending'
+                        ? `Pendientes (${counts.pending})`
+                        : item.id === 'inactive'
+                          ? `Inactivos (${counts.inactive})`
+                          : item.id === 'active'
+                            ? `Activos (${counts.active})`
+                            : `Todos (${counts.all})`
+                  }
+                  active={filter === item.id}
+                  onPress={() => setFilter(item.id)}
+                />
+              ))}
+            </ScrollView>
+          </>
         ) : null}
       </View>
 
@@ -379,7 +624,7 @@ export default function AdminMapScreen() {
                 contentContainerStyle={styles.wideListContent}
                 showsVerticalScrollIndicator={false}
               >
-                {team.map(renderMemberRow)}
+                {teamList}
               </ScrollView>
             </View>
           ) : null}
@@ -397,7 +642,7 @@ export default function AdminMapScreen() {
           {selectedMember ? (
             <View style={styles.panel}>{renderSelectedCard(selectedMember)}</View>
           ) : null}
-          <View style={styles.mobileTeamList}>{team.map(renderMemberRow)}</View>
+          <View style={styles.mobileTeamList}>{teamList}</View>
         </ScrollView>
       )}
 
@@ -461,6 +706,87 @@ const styles = StyleSheet.create({
     color: colors.textSoft,
     fontSize: typography.small,
     lineHeight: 18,
+  },
+  alertsWrap: {
+    gap: spacing.xs,
+    marginTop: spacing.xs,
+    marginBottom: spacing.sm,
+    padding: spacing.sm,
+    borderRadius: radius.lg,
+    backgroundColor: 'rgba(24, 18, 8, 0.55)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 200, 87, 0.26)',
+  },
+  alertsHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  alertsTitle: {
+    color: colors.warning,
+    fontSize: typography.tiny,
+    fontWeight: '800',
+    letterSpacing: 0.2,
+    flex: 1,
+  },
+  alertsHint: {
+    color: colors.faint,
+    fontSize: 10,
+    fontWeight: '600',
+  },
+  alertsList: {
+    gap: 6,
+  },
+  alertsMore: {
+    color: colors.muted,
+    fontSize: 10,
+    marginTop: 2,
+  },
+  alertRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    padding: spacing.sm,
+    borderRadius: radius.md,
+    backgroundColor: 'rgba(255, 200, 87, 0.07)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 200, 87, 0.16)',
+  },
+  alertRowDanger: {
+    backgroundColor: 'rgba(248, 113, 113, 0.07)',
+    borderColor: 'rgba(248, 113, 113, 0.2)',
+  },
+  alertIcon: {
+    width: 30,
+    height: 30,
+    borderRadius: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  alertTitle: {
+    color: colors.text,
+    fontSize: typography.tiny,
+    fontWeight: '800',
+  },
+  alertDetail: {
+    color: colors.muted,
+    fontSize: 10.5,
+    lineHeight: 15,
+    marginTop: 1,
+  },
+  searchRow: {
+    marginTop: spacing.xs,
+    marginBottom: spacing.sm,
+  },
+  filterChips: {
+    gap: spacing.sm,
+    paddingBottom: spacing.xs,
+  },
+  emptyFilterText: {
+    color: colors.muted,
+    fontSize: typography.small,
+    lineHeight: 18,
+    padding: spacing.md,
   },
   emptyWrap: {
     flex: 1,
@@ -655,40 +981,6 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     gap: spacing.sm,
   },
-  stripContent: {
-    gap: spacing.sm,
-    paddingRight: spacing.lg,
-    paddingVertical: 2,
-  },
-  memberChip: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.sm,
-    paddingHorizontal: spacing.sm,
-    paddingVertical: 7,
-    borderRadius: radius.md,
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: colors.borderSoft,
-    maxWidth: 160,
-  },
-  memberChipActive: {
-    borderColor: colors.primary,
-    backgroundColor: colors.primarySoft,
-  },
-  memberChipText: {
-    gap: 1,
-    flexShrink: 1,
-  },
-  memberChipName: {
-    color: colors.textSoft,
-    fontSize: typography.tiny,
-    fontWeight: '700',
-  },
-  memberChipMeta: {
-    color: colors.faint,
-    fontSize: 9,
-  },
   wideList: {
     flex: 1,
   },
@@ -699,7 +991,7 @@ const styles = StyleSheet.create({
   wideRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: spacing.md,
+    gap: spacing.sm,
     padding: spacing.sm,
     paddingRight: spacing.md,
     borderRadius: radius.md,
@@ -711,6 +1003,12 @@ const styles = StyleSheet.create({
     borderColor: colors.primary,
     backgroundColor: colors.primarySoft,
   },
+  wideRowMain: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+  },
   wideName: {
     color: colors.text,
     fontSize: typography.small,
@@ -720,5 +1018,15 @@ const styles = StyleSheet.create({
     color: colors.muted,
     fontSize: typography.tiny,
     marginTop: 2,
+  },
+  rowRequest: {
+    width: 32,
+    height: 32,
+    borderRadius: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: 'rgba(45, 240, 181, 0.1)',
+    borderWidth: 1,
+    borderColor: 'rgba(45, 240, 181, 0.24)',
   },
 });
