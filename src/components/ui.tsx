@@ -490,6 +490,7 @@ export function Field({
           />
         ) : null}
         <TextInput
+          accessibilityLabel={rest.accessibilityLabel ?? label}
           placeholderTextColor={colors.faint}
           selectionColor={colors.primary}
           style={[styles.input, style]}

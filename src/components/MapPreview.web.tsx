@@ -31,6 +31,7 @@ type IframeHandle = { contentWindow: Window | null };
 type IframeProps = {
   ref?: Ref<IframeHandle>;
   srcDoc?: string;
+  sandbox?: string;
   title?: string;
   onLoad?: () => void;
   style?: StyleProp<ViewStyle>;
@@ -134,7 +135,7 @@ export function MapPreview({
     };
     const handler = (event: MapMessageEvent) => {
       const frameWindow = iframeRef.current?.contentWindow;
-      if (frameWindow && event?.source && event.source !== frameWindow) return;
+      if (!frameWindow || event?.source !== frameWindow) return;
       let message = event?.data;
       if (typeof message === 'string') {
         try {
@@ -185,12 +186,16 @@ export function MapPreview({
       <Iframe
         ref={iframeRef}
         srcDoc={html}
+        sandbox="allow-scripts"
         title={label ?? 'Mapa de GeoTrack'}
         onLoad={() => {
           lastSentRef.current = null;
           setReady(true);
         }}
-        style={styles.frame}
+        style={[
+          styles.frame,
+          !interactive && ({ pointerEvents: 'none' } as ViewStyle),
+        ]}
       />
       {label ? (
         <View style={styles.badge} pointerEvents="none">

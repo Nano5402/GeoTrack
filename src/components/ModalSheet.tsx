@@ -39,11 +39,12 @@ export function ModalSheet({
       onRequestClose={onClose}
     >
       <KeyboardAvoidingView
-        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
         style={styles.root}
       >
         <Pressable style={styles.backdrop} onPress={onClose} />
         <View
+          accessibilityViewIsModal
           style={[
             styles.sheet,
             { paddingBottom: Math.max(insets.bottom, spacing.xl) },

@@ -14,7 +14,7 @@ export const colors = {
   text: '#F4F9FF',
   textSoft: '#C9D8EA',
   muted: '#8EA3BF',
-  faint: '#5E7592',
+  faint: '#748CAB',
   primary: '#2DF0B5',
   primaryStrong: '#12C99A',
   primaryDark: '#065F46',

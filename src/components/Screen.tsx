@@ -1,7 +1,10 @@
+import { Ionicons } from '@expo/vector-icons';
 import {
+  Pressable,
   RefreshControl,
   ScrollView,
   StyleSheet,
+  Text,
   View,
   type StyleProp,
   type ViewStyle,
@@ -9,7 +12,27 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { HudBackdrop } from '@/components/HudBackdrop';
-import { colors, spacing } from '@/theme';
+import { useApp } from '@/hooks/useApp';
+import { colors, radius, spacing, typography } from '@/theme';
+
+function GlobalErrorBanner() {
+  const { error, clearError } = useApp();
+  if (!error) return null;
+  return (
+    <View style={styles.errorBanner} accessibilityRole="alert">
+      <Ionicons name="alert-circle" size={18} color={colors.danger} />
+      <Text style={styles.errorText}>{error}</Text>
+      <Pressable
+        onPress={clearError}
+        hitSlop={8}
+        accessibilityRole="button"
+        accessibilityLabel="Cerrar aviso de error"
+      >
+        <Ionicons name="close" size={18} color={colors.muted} />
+      </Pressable>
+    </View>
+  );
+}
 
 export function Screen({
   children,
@@ -37,6 +60,7 @@ export function Screen({
             contentContainerStyle,
           ]}
         >
+          <GlobalErrorBanner />
           {children}
         </View>
       </View>
@@ -66,6 +90,7 @@ export function Screen({
           ) : undefined
         }
       >
+        <GlobalErrorBanner />
         {children}
       </ScrollView>
     </View>
@@ -89,5 +114,23 @@ const styles = StyleSheet.create({
     alignSelf: 'center',
     paddingHorizontal: spacing.xl,
     paddingBottom: spacing.xxxl + spacing.lg,
+  },
+  errorBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm,
+    marginBottom: spacing.md,
+    borderRadius: radius.md,
+    backgroundColor: colors.dangerSoft,
+    borderWidth: 1,
+    borderColor: 'rgba(255, 123, 123, 0.36)',
+  },
+  errorText: {
+    flex: 1,
+    color: colors.text,
+    fontSize: typography.tiny,
+    lineHeight: 17,
   },
 });

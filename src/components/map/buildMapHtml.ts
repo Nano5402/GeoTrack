@@ -505,10 +505,13 @@ export function buildMapHtml({
       var cameraIcon =
         '<svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">' +
         '<path d="M9 4 7.2 6H4a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-3.2L15 4H9zm3 5a5 5 0 1 1 0 10 5 5 0 0 1 0-10zm0 2.2a2.8 2.8 0 1 0 0 5.6 2.8 2.8 0 0 0 0-5.6z"/></svg>';
-      var img = marker.image
-        ? '<img src="' + escapeHtml(marker.image) + '" alt="" onerror="this.style.display=\\'none\\';this.parentNode.classList.add(\\'no-img\\');" />'
+      var safeImage = /^(https?:|data:image\/|file:|blob:|content:)/i.test(marker.image || '')
+        ? marker.image
         : '';
-      var cls = 'ronda-photo' + (marker.image ? '' : ' no-img') + (marker.selected ? ' selected' : '');
+      var img = safeImage
+        ? '<img src="' + escapeHtml(safeImage) + '" alt="" onerror="this.style.display=\\'none\\';this.parentNode.classList.add(\\'no-img\\');" />'
+        : '';
+      var cls = 'ronda-photo' + (safeImage ? '' : ' no-img') + (marker.selected ? ' selected' : '');
       return '<div class="' + cls + '">' + img +
         '<span class="ronda-photo-fallback">' + cameraIcon + '</span></div>';
     }

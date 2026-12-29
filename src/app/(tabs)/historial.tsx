@@ -1,4 +1,4 @@
-import { router } from 'expo-router';
+import { Redirect, router } from 'expo-router';
 import { useMemo, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
@@ -65,6 +65,8 @@ export default function HistoryScreen() {
   }, [base, filter]);
 
   const hasActiveFilters = range !== 'all' || query.trim().length > 0 || filter !== 'all';
+
+  if (profile?.role === 'supervisor') return <Redirect href="/" />;
 
   return (
     <Screen refreshing={refreshing} onRefresh={refresh}>

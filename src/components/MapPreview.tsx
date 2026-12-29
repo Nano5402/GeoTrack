@@ -166,21 +166,34 @@ export function MapPreview({
 
   return (
     <View style={[styles.wrap, height != null ? { height } : styles.fill, style]}>
-      <NativeWebView
-        ref={webviewRef}
-        source={source}
+      <View
         style={StyleSheet.absoluteFill}
-        originWhitelist={['*']}
-        javaScriptEnabled
-        domStorageEnabled
-        scrollEnabled={false}
-        bounces={false}
-        overScrollMode="never"
-        setSupportMultipleWindows={false}
         pointerEvents={interactive ? 'auto' : 'none'}
-        onMessage={handleMessage}
-        androidLayerType="hardware"
-      />
+      >
+        <NativeWebView
+          ref={webviewRef}
+          source={source}
+          style={StyleSheet.absoluteFill}
+          originWhitelist={['about:blank', 'data:*']}
+          javaScriptEnabled
+          domStorageEnabled
+          scrollEnabled={false}
+          bounces={false}
+          overScrollMode="never"
+          setSupportMultipleWindows={false}
+          onShouldStartLoadWithRequest={(request: { url?: string }) => {
+            const url = String(request?.url ?? '');
+            return (
+              !url ||
+              url === 'about:blank' ||
+              url.startsWith('about:') ||
+              url.startsWith('data:')
+            );
+          }}
+          onMessage={handleMessage}
+          androidLayerType="hardware"
+        />
+      </View>
       {label ? (
         <View style={styles.badge} pointerEvents="none">
           <View style={styles.badgeDot} />

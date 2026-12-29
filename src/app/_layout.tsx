@@ -75,9 +75,10 @@ function NotificationRouter() {
   }, []);
 
   useEffect(() => {
-    if (!pending || booting || !profile || profile.role !== pending.audience) return;
+    if (!pending || booting || !profile) return;
     if (navigatedId.current === pending.id) return;
     navigatedId.current = pending.id;
+    if (profile.role !== pending.audience) return;
     router.push(pending.url as Parameters<typeof router.push>[0]);
   }, [booting, pending, profile]);
 
