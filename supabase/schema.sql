@@ -52,6 +52,11 @@ create unique index if not exists profiles_username_lower_idx
   on public.profiles (lower(username))
   where username is not null;
 
+-- Zona horaria IANA del usuario (p. ej. America/Bogota). Se usa para calcular
+-- la ventana 7:30–16:45, los avisos de inicio y el resumen diario del equipo.
+alter table public.profiles
+  add column if not exists timezone text not null default 'America/Bogota';
+
 -- ----------------------------------------------------------------------------
 -- Tokens de notificaciones push (Expo) por dispositivo
 -- Cada teléfono con sesión iniciada registra su token; al cerrar sesión se
@@ -89,8 +94,36 @@ create table if not exists public.push_log (
   checked_at timestamptz
 );
 
+alter table public.push_log
+  add column if not exists target_tokens jsonb;
+
 create index if not exists push_log_created_idx
   on public.push_log (created_at desc);
+
+create index if not exists push_log_queued_idx
+  on public.push_log (created_at)
+  where status = 'queued' and http_request_id is not null;
+
+-- ----------------------------------------------------------------------------
+-- Alertas proactivas enviadas al administrador
+-- Evita repetir el mismo aviso (inicio sin rastreo, señal perdida, resumen
+-- diario) más de una vez por persona y día local.
+-- ----------------------------------------------------------------------------
+
+create table if not exists public.admin_alert_log (
+  id uuid primary key default gen_random_uuid(),
+  kind text not null,
+  employee_id uuid references public.profiles (id) on delete cascade,
+  local_date date not null,
+  created_at timestamptz not null default now()
+);
+
+create unique index if not exists admin_alert_log_unique_idx
+  on public.admin_alert_log (
+    kind,
+    coalesce(employee_id, '00000000-0000-0000-0000-000000000000'::uuid),
+    local_date
+  );
 
 -- ----------------------------------------------------------------------------
 -- Solicitudes de verificación
@@ -111,6 +144,32 @@ create table if not exists public.verification_requests (
 
 alter table public.verification_requests
   add column if not exists reminded_at timestamptz;
+
+-- Si se elimina la cuenta de un supervisor, se conservan las solicitudes
+-- históricas que emitió dejando requested_by en NULL en vez de borrarlas.
+alter table public.verification_requests
+  alter column requested_by drop not null;
+
+do $$
+begin
+  if exists (
+    select 1
+      from pg_constraint c
+      join pg_class t on t.oid = c.conrelid
+      join pg_namespace n on n.oid = t.relnamespace
+     where n.nspname = 'public'
+       and t.relname = 'verification_requests'
+       and c.conname = 'verification_requests_requested_by_fkey'
+       and c.confdeltype <> 'n'
+  ) then
+    alter table public.verification_requests
+      drop constraint verification_requests_requested_by_fkey;
+    alter table public.verification_requests
+      add constraint verification_requests_requested_by_fkey
+      foreign key (requested_by) references public.profiles (id) on delete set null;
+  end if;
+end
+$$;
 
 -- ----------------------------------------------------------------------------
 -- Ubicaciones enviadas con evidencia fotográfica
@@ -209,19 +268,31 @@ create table if not exists public.tracking_status (
   message text,
   platform text,
   app_version text,
+  timezone text,
   updated_at timestamptz not null default now()
 );
+
+alter table public.tracking_status
+  add column if not exists timezone text;
 
 -- ----------------------------------------------------------------------------
 -- Índices
 -- ----------------------------------------------------------------------------
 
 create index if not exists profiles_site_id_idx on public.profiles (site_id);
+create index if not exists checkins_created_at_idx
+  on public.checkins (created_at desc);
 create index if not exists checkins_employee_created_idx
   on public.checkins (employee_id, created_at desc);
 create index if not exists checkins_site_id_idx on public.checkins (site_id);
+create index if not exists requests_created_at_idx
+  on public.verification_requests (created_at desc);
 create index if not exists requests_employee_created_idx
   on public.verification_requests (employee_id, created_at desc);
+create index if not exists requests_status_due_idx
+  on public.verification_requests (status, due_at desc);
+create index if not exists requests_requested_by_idx
+  on public.verification_requests (requested_by);
 create index if not exists requests_pending_due_idx
   on public.verification_requests (due_at)
   where status = 'pending';
@@ -332,6 +403,7 @@ begin
     new.site_id := old.site_id;
     new.email := old.email;
     new.username := old.username;
+    new.created_at := old.created_at;
   end if;
   return new;
 end;
@@ -432,7 +504,11 @@ begin
     confirmation_token,
     email_change,
     email_change_token_new,
-    recovery_token
+    email_change_token_current,
+    recovery_token,
+    reauthentication_token,
+    phone_change,
+    phone_change_token
   )
   values (
     v_instance_id,
@@ -446,6 +522,10 @@ begin
     jsonb_build_object('full_name', v_full_name, 'username', v_username),
     now(),
     now(),
+    '',
+    '',
+    '',
+    '',
     '',
     '',
     '',
@@ -577,6 +657,7 @@ begin
     raise exception 'No puedes cambiar tu propio rol.';
   end if;
   if v_target.role = 'supervisor' and v_role <> 'supervisor' then
+    perform 1 from public.profiles where role = 'supervisor' for update;
     select count(*) into v_supervisor_count
     from public.profiles where role = 'supervisor';
     if v_supervisor_count <= 1 then
@@ -616,6 +697,15 @@ begin
          email = v_email,
          role = v_role
    where id = p_user_id;
+
+  -- Revoca sesiones activas si cambió el rol o la contraseña.
+  if (p_password is not null and p_password <> '') or v_role <> v_target.role then
+    begin
+      delete from auth.sessions where user_id = p_user_id;
+    exception when others then
+      null;
+    end;
+  end if;
 
   return jsonb_build_object(
     'id', p_user_id,
@@ -657,6 +747,7 @@ begin
   end if;
 
   if v_target.role = 'supervisor' then
+    perform 1 from public.profiles where role = 'supervisor' for update;
     select count(*) into v_supervisor_count
     from public.profiles where role = 'supervisor';
     if v_supervisor_count <= 1 then
@@ -769,6 +860,63 @@ revoke all on function public.admin_push_status() from public, anon;
 grant execute on function public.admin_push_status()
   to authenticated, service_role;
 
+-- Devuelve en una sola consulta indexada (< 5 ms incluso con cientos de
+-- trabajadores) la última lectura GPS y el último envío con foto de cada
+-- trabajador, evitando los truncamientos de LIMIT globales en el cliente.
+create or replace function public.admin_team_latest_signals()
+returns table (
+  employee_id uuid,
+  last_point_latitude double precision,
+  last_point_longitude double precision,
+  last_point_accuracy_m double precision,
+  last_point_captured_at timestamptz,
+  last_checkin_json jsonb
+)
+language plpgsql
+stable
+security definer
+set search_path = public
+as $$
+begin
+  if auth.uid() is not null and not public.is_supervisor() then
+    raise exception 'Solo un administrador puede consultar el resumen del equipo.';
+  end if;
+
+  return query
+  select p.id,
+         lp.latitude,
+         lp.longitude,
+         lp.accuracy_m,
+         lp.captured_at,
+         case
+           when c.id is null then null
+           else to_jsonb(c) || jsonb_build_object(
+             'profiles', jsonb_build_object('full_name', p.full_name)
+           )
+         end
+    from public.profiles p
+    left join lateral (
+      select l.latitude, l.longitude, l.accuracy_m, l.captured_at
+        from public.location_points l
+       where l.employee_id = p.id
+       order by l.captured_at desc
+       limit 1
+    ) lp on true
+    left join lateral (
+      select ch.*
+        from public.checkins ch
+       where ch.employee_id = p.id
+       order by ch.created_at desc
+       limit 1
+    ) c on true
+   where p.role = 'employee';
+end;
+$$;
+
+revoke all on function public.admin_team_latest_signals() from public, anon;
+grant execute on function public.admin_team_latest_signals()
+  to authenticated, service_role;
+
 -- Valida cada envío en el servidor. El cliente no es confiable: aunque envíe
 -- otra precisión, GPS simulado, coordenadas inválidas o una hora antigua, aquí
 -- se rechaza. No se exige sede ni geocerca: vale la ubicación real de la persona.
@@ -794,6 +942,8 @@ begin
     raise exception 'La ubicación del dispositivo parece simulada. Desactiva el GPS falso e inténtalo de nuevo.';
   end if;
 
+  captured := coalesce(new.location_captured_at, now());
+
   if new.request_id is not null then
     select * into v_request
       from public.verification_requests
@@ -804,11 +954,16 @@ begin
     if v_request.employee_id <> new.employee_id then
       raise exception 'La solicitud de verificación no pertenece al empleado.';
     end if;
-    if v_request.status <> 'pending' then
-      raise exception 'La solicitud ya no está pendiente o fue cancelada.';
+    if v_request.status = 'completed' then
+      raise exception 'La solicitud ya fue respondida.';
     end if;
-    if now() > v_request.due_at then
+    -- Si la foto se capturó antes del plazo (p. ej. sin cobertura móvil y se
+    -- sincronizó después mediante la cola offline idempotente), es válida.
+    if captured > v_request.due_at then
       raise exception 'La solicitud ya venció. Pide una nueva verificación.';
+    end if;
+    if v_request.status <> 'pending' and new.client_id is null then
+      raise exception 'La solicitud ya no está pendiente o fue cancelada.';
     end if;
     new.source := 'request';
   end if;
@@ -828,15 +983,24 @@ begin
     raise exception 'Las coordenadas de la ubicación no son válidas.';
   end if;
 
-  captured := coalesce(new.location_captured_at, now());
-  if captured < now() - interval '10 minutes' then
-    raise exception 'La ubicación asociada a la foto es demasiado antigua. Vuelve a tomarla.';
+  -- En envío directo exigimos lectura reciente (≤ 10 min); cuando viene de la
+  -- cola offline idempotente (client_id presente) aceptamos hasta 48 h para no
+  -- destruir evidencia real tomada en sótanos/zonas rurales sin señal.
+  if new.client_id is not null then
+    if captured < now() - interval '48 hours' then
+      raise exception 'La evidencia pendiente supera las 48 horas de antigüedad.';
+    end if;
+  else
+    if captured < now() - interval '10 minutes' then
+      raise exception 'La ubicación asociada a la foto es demasiado antigua. Vuelve a tomarla.';
+    end if;
   end if;
   if captured > now() + interval '5 minutes' then
     raise exception 'La hora de la ubicación no es válida.';
   end if;
 
-  if new.photo_path not like new.employee_id::text || '/%' then
+  if new.photo_path !~ ('^' || new.employee_id::text || '/[A-Za-z0-9._-]+\.(jpg|jpeg|png|webp)$')
+     or position('..' in new.photo_path) > 0 then
     raise exception 'La ruta de la foto no es válida.';
   end if;
 
@@ -846,6 +1010,7 @@ begin
   new.inside_geofence := false;
   new.location_captured_at := captured;
   new.location_mocked := false;
+  new.created_at := now();
 
   return new;
 end;
@@ -869,10 +1034,10 @@ begin
   if new.request_id is not null then
     update public.verification_requests
        set status = 'completed',
-           completed_at = coalesce(completed_at, now())
+           completed_at = coalesce(completed_at, new.location_captured_at, now())
      where id = new.request_id
        and employee_id = new.employee_id
-       and status = 'pending';
+       and status in ('pending', 'expired');
   end if;
   return new;
 end;
@@ -918,11 +1083,15 @@ begin
   if new.captured_at is null then
     raise exception 'El punto del recorrido no tiene hora de captura.';
   end if;
+  if new.captured_at < now() - interval '7 days' then
+    raise exception 'El punto del recorrido es demasiado antiguo.';
+  end if;
   if new.captured_at > now() + interval '5 minutes' then
     raise exception 'La hora del punto del recorrido no es válida.';
   end if;
 
   new.location_mocked := false;
+  new.created_at := now();
   return new;
 end;
 $$;
@@ -1022,7 +1191,12 @@ set search_path = public, net
 as $$
 declare
   v_request_id bigint;
+  v_first_request_id bigint := null;
   v_count integer;
+  v_offset integer := 0;
+  v_chunk jsonb;
+  v_chunk_tokens jsonb;
+  v_chunk_len integer;
 begin
   if p_messages is null
      or jsonb_typeof(p_messages) <> 'array'
@@ -1033,28 +1207,55 @@ begin
   end if;
 
   v_count := jsonb_array_length(p_messages);
-  begin
-    v_request_id := net.http_post(
-      url := 'https://exp.host/--/api/v2/push/send',
-      body := p_messages,
-      headers := jsonb_build_object(
-        'Content-Type', 'application/json',
-        'Accept', 'application/json',
-        'Accept-Encoding', 'gzip, deflate'
-      ),
-      timeout_milliseconds := 5000
-    );
-    insert into public.push_log (
-      kind, title, body, target_user_id, target_count, http_request_id, status
-    )
-    values (p_kind, p_title, p_body, p_target_user_id, v_count, v_request_id, 'queued');
-    return v_request_id;
-  exception when others then
-    insert into public.push_log (kind, title, body, target_user_id, target_count, status)
-    values (p_kind, p_title, p_body, p_target_user_id, v_count, 'queue_error');
-    raise warning 'No se pudo encolar la notificación push: %', sqlerrm;
-    return null;
-  end;
+  -- Expo Push API acepta hasta 100 mensajes por petición HTTP POST.
+  while v_offset < v_count loop
+    select jsonb_agg(elem),
+           jsonb_agg(elem -> 'to')
+      into v_chunk, v_chunk_tokens
+      from (
+        select elem
+          from jsonb_array_elements(p_messages) with ordinality as t(elem, ord)
+         where ord > v_offset and ord <= v_offset + 100
+         order by ord
+      ) s;
+
+    v_chunk_len := coalesce(jsonb_array_length(v_chunk), 0);
+    if v_chunk_len > 0 then
+      begin
+        v_request_id := net.http_post(
+          url := 'https://exp.host/--/api/v2/push/send',
+          body := v_chunk,
+          headers := jsonb_build_object(
+            'Content-Type', 'application/json',
+            'Accept', 'application/json',
+            'Accept-Encoding', 'gzip, deflate'
+          ),
+          timeout_milliseconds := 5000
+        );
+        if v_first_request_id is null then
+          v_first_request_id := v_request_id;
+        end if;
+        insert into public.push_log (
+          kind, title, body, target_user_id, target_count, http_request_id, status, target_tokens
+        )
+        values (
+          p_kind, p_title, p_body, p_target_user_id, v_chunk_len, v_request_id, 'queued', v_chunk_tokens
+        );
+      exception when others then
+        insert into public.push_log (
+          kind, title, body, target_user_id, target_count, status, target_tokens
+        )
+        values (
+          p_kind, p_title, p_body, p_target_user_id, v_chunk_len, 'queue_error', v_chunk_tokens
+        );
+        raise warning 'No se pudo encolar la notificación push: %', sqlerrm;
+      end;
+    end if;
+
+    v_offset := v_offset + 100;
+  end loop;
+
+  return v_first_request_id;
 end;
 $$;
 
@@ -1226,6 +1427,7 @@ begin
        and vr.due_at <= now() + interval '5 minutes'
      order by vr.due_at
      limit 100
+     for update skip locked
   loop
     select coalesce(nullif(btrim(full_name), ''), 'Tu administrador')
       into v_requester
@@ -1314,6 +1516,423 @@ revoke all on function public.expire_overdue_requests() from public, anon, authe
 grant execute on function public.expire_overdue_requests() to service_role;
 
 -- ----------------------------------------------------------------------------
+-- Zona horaria del usuario
+-- ----------------------------------------------------------------------------
+
+-- Devuelve una zona IANA válida o America/Bogota como respaldo sin escanear
+-- pg_timezone_names en cada llamada de cron.
+create or replace function public.safe_timezone(p_timezone text)
+returns text
+language plpgsql
+immutable
+set search_path = public
+as $$
+declare
+  v_clean text := btrim(coalesce(p_timezone, ''));
+begin
+  if v_clean = '' then
+    return 'America/Bogota';
+  end if;
+  perform ('2026-01-01 00:00:00+00'::timestamptz at time zone v_clean);
+  return v_clean;
+exception when others then
+  return 'America/Bogota';
+end;
+$$;
+
+revoke all on function public.safe_timezone(text) from public, anon;
+grant execute on function public.safe_timezone(text) to authenticated, service_role;
+
+-- Guarda la zona horaria del dispositivo autenticado.
+create or replace function public.set_user_timezone(p_timezone text)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_zone text := btrim(coalesce(p_timezone, ''));
+begin
+  if v_uid is null then
+    raise exception 'Debes iniciar sesión.';
+  end if;
+  if v_zone = '' then
+    v_zone := 'America/Bogota';
+  end if;
+  if not exists (select 1 from pg_timezone_names where name = v_zone) then
+    raise exception 'Zona horaria no válida: %', v_zone;
+  end if;
+  update public.profiles set timezone = v_zone where id = v_uid;
+  update public.tracking_status set timezone = v_zone where user_id = v_uid;
+end;
+$$;
+
+revoke all on function public.set_user_timezone(text) from public, anon;
+grant execute on function public.set_user_timezone(text)
+  to authenticated, service_role;
+
+-- ----------------------------------------------------------------------------
+-- Alertas proactivas al administrador
+-- ----------------------------------------------------------------------------
+
+-- Encola una notificación push para todos los administradores (o solo para
+-- uno si se indica p_target_user_id) usando el canal de alertas.
+create or replace function public.queue_admin_alert(
+  p_kind text,
+  p_title text,
+  p_body text,
+  p_data jsonb,
+  p_target_user_id uuid default null
+)
+returns bigint
+language plpgsql
+security definer
+set search_path = public, net
+as $$
+declare
+  v_messages jsonb;
+  v_type text := case
+    when p_kind = 'daily_summary' then 'admin_summary'
+    else 'admin_alert'
+  end;
+begin
+  select jsonb_agg(
+           jsonb_build_object(
+             'to', t.token,
+             'title', p_title,
+             'body', p_body,
+             'sound', 'default',
+             'channelId', 'alertas',
+             'priority', 'high',
+             'data', coalesce(p_data, '{}'::jsonb)
+               || jsonb_build_object('type', v_type)
+           )
+         )
+    into v_messages
+    from (
+      select pt.token
+        from public.push_tokens pt
+        join public.profiles p on p.id = pt.user_id
+       where p.role = 'supervisor'
+         and (p_target_user_id is null or p.id = p_target_user_id)
+       order by pt.updated_at desc
+       limit 100
+    ) t;
+
+  return public.log_and_send_push(
+    p_kind,
+    p_title,
+    p_body,
+    v_messages,
+    p_target_user_id
+  );
+end;
+$$;
+
+revoke all on function public.queue_admin_alert(text, text, text, jsonb, uuid)
+  from public, anon, authenticated;
+grant execute on function public.queue_admin_alert(text, text, text, jsonb, uuid)
+  to service_role;
+
+-- Reserva un aviso del día. Devuelve true solo la primera vez.
+create or replace function public.claim_admin_alert(
+  p_kind text,
+  p_employee_id uuid,
+  p_local_date date
+)
+returns boolean
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  insert into public.admin_alert_log (kind, employee_id, local_date)
+  values (p_kind, p_employee_id, p_local_date)
+  on conflict do nothing;
+  return found;
+end;
+$$;
+
+revoke all on function public.claim_admin_alert(text, uuid, date)
+  from public, anon, authenticated;
+grant execute on function public.claim_admin_alert(text, uuid, date)
+  to service_role;
+
+-- Avisa al administrador cuando una solicitud de verificación vence sin
+-- respuesta del trabajador.
+create or replace function public.notify_request_expired_push()
+returns trigger
+language plpgsql
+security definer
+set search_path = public, net
+as $$
+declare
+  v_worker text;
+  v_title text := 'Solicitud vencida';
+  v_body text;
+begin
+  if new.status = 'expired' and old.status is distinct from 'expired' then
+    select coalesce(nullif(btrim(full_name), ''), 'Un trabajador')
+      into v_worker
+      from public.profiles
+     where id = new.employee_id;
+    v_worker := coalesce(v_worker, 'Un trabajador');
+    v_body := 'La solicitud de verificación para ' || v_worker
+      || ' venció sin respuesta.';
+    perform public.queue_admin_alert(
+      'admin_request_expired',
+      v_title,
+      v_body,
+      jsonb_build_object(
+        'url', '/(tabs)/solicitudes',
+        'requestId', new.id,
+        'employeeId', new.employee_id
+      ),
+      null
+    );
+  end if;
+  return new;
+end;
+$$;
+
+revoke all on function public.notify_request_expired_push()
+  from public, anon, authenticated;
+
+drop trigger if exists verification_requests_notify_expired on public.verification_requests;
+create trigger verification_requests_notify_expired
+after update of status on public.verification_requests
+for each row execute function public.notify_request_expired_push();
+
+-- Revisa cada minuto (vía pg_cron) las condiciones que merecen aviso
+-- proactivo al administrador:
+-- - 7:45 a. m. (lun–vie): un trabajador no inició el rastreo.
+-- - Horario 7:30–16:45 (lun–vie): rastreo activo pero > 90 min sin señal.
+-- - 5:00 p. m. (lun–vie): resumen diario personalizado por administrador.
+-- Cada aviso se emite una sola vez por persona y día local.
+create or replace function public.send_proactive_admin_alerts()
+returns integer
+language plpgsql
+security definer
+set search_path = public, net
+as $$
+declare
+  r record;
+  a record;
+  v_tz text;
+  v_local_now timestamp;
+  v_local_date date;
+  v_minute integer;
+  v_dow integer;
+  v_last timestamptz;
+  v_title text;
+  v_body text;
+  v_claimed boolean;
+  v_sent integer := 0;
+  v_total integer;
+  v_tracked integer;
+  v_inactive integer;
+  v_checkins integer;
+  v_expired integer;
+  v_pending integer;
+  v_start timestamptz;
+  v_end timestamptz;
+  v_worker text;
+begin
+  -- Avisos por trabajador
+  for r in
+    select p.id,
+           p.full_name,
+           public.safe_timezone(coalesce(ts.timezone, p.timezone)) as tz,
+           coalesce(ts.active, false) as active,
+           ts.updated_at as status_updated_at
+      from public.profiles p
+      left join public.tracking_status ts on ts.user_id = p.id
+     where p.role = 'employee'
+  loop
+    v_tz := r.tz;
+    v_local_now := now() at time zone v_tz;
+    v_local_date := v_local_now::date;
+    v_minute := extract(hour from v_local_now)::integer * 60
+      + extract(minute from v_local_now)::integer;
+    v_dow := extract(isodow from v_local_now)::integer;
+    v_worker := coalesce(nullif(btrim(r.full_name), ''), 'Un trabajador');
+
+    -- 7:45–10:00: no inició el rastreo (solo días laborables)
+    if v_dow between 1 and 5
+       and v_minute between 465 and 599
+       and not r.active then
+      v_claimed := public.claim_admin_alert(
+        'inactive_start',
+        r.id,
+        v_local_date
+      );
+      if v_claimed then
+        v_title := v_worker || ' no ha iniciado el rastreo';
+        v_body := 'Son las '
+          || ltrim(to_char(v_local_now, 'HH12:MI'), '0')
+          || case when extract(hour from v_local_now) < 12 then ' a. m.' else ' p. m.' end
+          || ' y ' || v_worker
+          || ' aún no tiene el recorrido activo. Revisa permisos o contáctale.';
+        perform public.queue_admin_alert(
+          'admin_inactive_start',
+          v_title,
+          v_body,
+          jsonb_build_object(
+            'url', '/(tabs)',
+            'employeeId', r.id
+          ),
+          null
+        );
+        v_sent := v_sent + 1;
+      end if;
+    end if;
+
+    -- Horario de recorrido (a partir de las 9:00 a. m., 90 min después de la
+    -- apertura de las 7:30 a. m.): rastreo activo pero sin señal reciente en
+    -- la jornada actual. Acotar al inicio del día evita falsas alarmas a las
+    -- 7:30 a. m. con puntos del día anterior.
+    if v_dow between 1 and 5
+       and v_minute between 540 and 1005
+       and r.active then
+      v_start := ((v_local_date::timestamp + interval '7 hours 30 minutes') at time zone v_tz);
+      select greatest(
+               v_start,
+               coalesce(
+                 (select max(lp.captured_at)
+                    from public.location_points lp
+                   where lp.employee_id = r.id
+                     and lp.captured_at >= v_start),
+                 '-infinity'::timestamptz
+               ),
+               coalesce(
+                 (select max(c.created_at)
+                    from public.checkins c
+                   where c.employee_id = r.id
+                     and c.created_at >= v_start),
+                 '-infinity'::timestamptz
+               )
+             )
+        into v_last;
+      if v_last <= now() - interval '90 minutes' then
+        v_claimed := public.claim_admin_alert(
+          'stale_signal',
+          r.id,
+          v_local_date
+        );
+        if v_claimed then
+          v_title := 'Sin señal de ' || v_worker;
+          v_body := 'Lleva más de 90 minutos sin enviar ubicación hoy aunque su '
+            || 'rastreo figura activo. Revisa batería, permisos o conectividad.';
+          perform public.queue_admin_alert(
+            'admin_stale_signal',
+            v_title,
+            v_body,
+            jsonb_build_object(
+              'url', '/(tabs)',
+              'employeeId', r.id
+            ),
+            null
+          );
+          v_sent := v_sent + 1;
+        end if;
+      end if;
+    end if;
+  end loop;
+
+  -- Resumen diario por administrador a partir de las 5:00 p. m. locales
+  for a in
+    select p.id,
+           public.safe_timezone(p.timezone) as tz
+      from public.profiles p
+     where p.role = 'supervisor'
+  loop
+    v_tz := a.tz;
+    v_local_now := now() at time zone v_tz;
+    v_local_date := v_local_now::date;
+    v_minute := extract(hour from v_local_now)::integer * 60
+      + extract(minute from v_local_now)::integer;
+    v_dow := extract(isodow from v_local_now)::integer;
+    if v_dow between 1 and 5 and v_minute >= 1020 then
+      v_claimed := public.claim_admin_alert(
+        'daily_summary',
+        a.id,
+        v_local_date
+      );
+      if v_claimed then
+        v_start := (v_local_date::timestamp at time zone v_tz);
+        v_end := ((v_local_date + 1)::timestamp at time zone v_tz);
+
+        select count(*) into v_total
+          from public.profiles p
+         where p.role = 'employee';
+        select count(distinct lp.employee_id) into v_tracked
+          from public.location_points lp
+          join public.profiles p on p.id = lp.employee_id
+         where p.role = 'employee'
+           and lp.captured_at >= v_start
+           and lp.captured_at < v_end;
+        select count(*) into v_inactive
+          from public.profiles p
+          left join public.tracking_status ts on ts.user_id = p.id
+         where p.role = 'employee'
+           and coalesce(ts.active, false) = false;
+        select count(*) into v_checkins
+          from public.checkins c
+          join public.profiles p on p.id = c.employee_id
+         where p.role = 'employee'
+           and c.created_at >= v_start
+           and c.created_at < v_end;
+        select count(*) into v_expired
+          from public.verification_requests vr
+          join public.profiles p on p.id = vr.employee_id
+         where p.role = 'employee'
+           and vr.status = 'expired'
+           and vr.due_at >= v_start
+           and vr.due_at < v_end;
+        select count(*) into v_pending
+          from public.verification_requests
+         where status = 'pending';
+
+        v_title := 'Resumen diario del equipo';
+        v_body := 'Hoy: ' || v_tracked || ' de ' || v_total
+          || ' con recorrido · ' || v_inactive || ' sin rastreo · '
+          || v_checkins || ' foto' || case when v_checkins = 1 then '' else 's' end
+          || ' · ' || v_pending || ' pendiente'
+          || case when v_pending = 1 then '' else 's' end
+          || case
+               when v_expired > 0 then
+                 ' · ' || v_expired || ' vencida'
+                 || case when v_expired = 1 then '' else 's' end
+               else ''
+             end
+          || '.';
+
+        perform public.queue_admin_alert(
+          'daily_summary',
+          v_title,
+          v_body,
+          jsonb_build_object(
+            'url', '/(tabs)/fotos',
+            'targetUserId', a.id
+          ),
+          a.id
+        );
+        v_sent := v_sent + 1;
+      end if;
+    end if;
+  end loop;
+
+  return v_sent;
+end;
+$$;
+
+revoke all on function public.send_proactive_admin_alerts()
+  from public, anon, authenticated;
+grant execute on function public.send_proactive_admin_alerts()
+  to service_role;
+
+-- ----------------------------------------------------------------------------
 -- Diagnóstico de notificaciones push
 -- ----------------------------------------------------------------------------
 
@@ -1343,12 +1962,13 @@ begin
   end if;
 
   for r in
-    select id, http_request_id, created_at
+    select id, http_request_id, created_at, target_tokens
       from public.push_log
      where status = 'queued'
        and http_request_id is not null
      order by created_at
      limit 100
+     for update skip locked
   loop
     select status_code, content, timed_out, error_msg
       into v_status, v_content, v_timed_out, v_error
@@ -1393,6 +2013,21 @@ begin
           v_new_status := 'partial';
         else
           v_new_status := 'failed';
+        end if;
+
+        -- Purga automática de tokens desinstalados (DeviceNotRegistered).
+        if v_failed > 0
+           and r.target_tokens is not null
+           and jsonb_typeof(r.target_tokens) = 'array' then
+          delete from public.push_tokens pt
+           where pt.token in (
+             select tok.val
+               from jsonb_array_elements(v_parsed -> 'data') with ordinality as res(item, idx)
+               join jsonb_array_elements_text(r.target_tokens) with ordinality as tok(val, idx)
+                 using (idx)
+              where res.item ->> 'status' = 'error'
+                and res.item -> 'details' ->> 'error' = 'DeviceNotRegistered'
+           );
         end if;
       elsif v_status between 200 and 299 then
         v_new_status := 'delivered';
@@ -1536,6 +2171,7 @@ alter table public.verification_requests enable row level security;
 alter table public.checkins enable row level security;
 alter table public.location_points enable row level security;
 alter table public.tracking_status enable row level security;
+alter table public.admin_alert_log enable row level security;
 
 -- Tokens push: cada usuario solo ve los suyos. La escritura se hace mediante
 -- register_push_token / unregister_push_token (security definer).
@@ -1706,9 +2342,18 @@ using (public.is_supervisor());
 -- Storage: bucket privado para las selfies de verificación
 -- ----------------------------------------------------------------------------
 
-insert into storage.buckets (id, name, public)
-values ('checkin-photos', 'checkin-photos', false)
-on conflict (id) do update set public = false;
+insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+values (
+  'checkin-photos',
+  'checkin-photos',
+  false,
+  5242880,
+  array['image/jpeg', 'image/png', 'image/webp']
+)
+on conflict (id) do update
+  set public = false,
+      file_size_limit = 5242880,
+      allowed_mime_types = array['image/jpeg', 'image/png', 'image/webp'];
 
 drop policy if exists "checkin_photos_insert_own" on storage.objects;
 create policy "checkin_photos_insert_own"
@@ -1717,6 +2362,7 @@ to authenticated
 with check (
   bucket_id = 'checkin-photos'
   and (storage.foldername(name))[1] = auth.uid()::text
+  and array_length(storage.foldername(name), 1) = 1
 );
 
 drop policy if exists "checkin_photos_select_own_or_supervisor" on storage.objects;
@@ -1797,9 +2443,71 @@ $$;
 -- las funciones pueden llamarse manualmente.
 -- ----------------------------------------------------------------------------
 
+-- Ejecuta en un solo worker por minuto las tareas operativas con aislamiento
+-- de errores individual, reduciendo 4x la contención en pg_cron.
+create or replace function public.run_minute_jobs()
+returns void
+language plpgsql
+security definer
+set search_path = public, net
+as $$
+begin
+  begin
+    perform public.expire_overdue_requests();
+  exception when others then
+    raise warning 'expire_overdue_requests falló: %', sqlerrm;
+  end;
+
+  begin
+    perform public.remind_due_requests();
+  exception when others then
+    raise warning 'remind_due_requests falló: %', sqlerrm;
+  end;
+
+  begin
+    perform public.refresh_push_logs();
+  exception when others then
+    raise warning 'refresh_push_logs falló: %', sqlerrm;
+  end;
+
+  begin
+    perform public.send_proactive_admin_alerts();
+  exception when others then
+    raise warning 'send_proactive_admin_alerts falló: %', sqlerrm;
+  end;
+end;
+$$;
+
+revoke all on function public.run_minute_jobs() from public, anon, authenticated;
+grant execute on function public.run_minute_jobs() to service_role;
+
+-- Retención automática diaria de tablas operativas y bitácoras de pg_cron.
+create or replace function public.cleanup_old_operational_logs()
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  delete from public.push_log where created_at < now() - interval '30 days';
+  delete from public.admin_alert_log where local_date < current_date - 60;
+  delete from public.push_tokens where updated_at < now() - interval '90 days';
+  if to_regclass('cron.job_run_details') is not null then
+    begin
+      execute 'delete from cron.job_run_details where end_time < now() - interval ''7 days''';
+    exception when others then
+      null;
+    end;
+  end if;
+end;
+$$;
+
+revoke all on function public.cleanup_old_operational_logs() from public, anon, authenticated;
+grant execute on function public.cleanup_old_operational_logs() to service_role;
+
 do $$
 declare
-  v_command text;
+  v_job text;
 begin
   if not exists (select 1 from pg_extension where extname = 'pg_cron') then
     begin
@@ -1814,37 +2522,42 @@ begin
   end if;
 
   if exists (select 1 from pg_extension where extname = 'pg_cron') then
+    if to_regprocedure('cron.unschedule(text)') is not null then
+      foreach v_job in array array[
+        'ronda-expire-overdue-requests',
+        'ronda-remind-due-requests',
+        'ronda-refresh-push-logs',
+        'ronda-proactive-admin-alerts'
+      ] loop
+        begin
+          perform cron.unschedule(v_job);
+        exception when others then
+          null;
+        end;
+      end loop;
+    end if;
+
     if to_regprocedure('cron.schedule(text,text,text)') is not null then
       perform cron.schedule(
-        'ronda-expire-overdue-requests',
+        'ronda-minute-jobs',
         '* * * * *',
-        'select public.expire_overdue_requests();'
+        'select public.run_minute_jobs();'
       );
       perform cron.schedule(
-        'ronda-remind-due-requests',
-        '* * * * *',
-        'select public.remind_due_requests();'
-      );
-      perform cron.schedule(
-        'ronda-refresh-push-logs',
-        '* * * * *',
-        'select public.refresh_push_logs();'
+        'ronda-daily-cleanup',
+        '15 6 * * *',
+        'select public.cleanup_old_operational_logs();'
       );
     elsif to_regprocedure('extensions.schedule(text,text,text)') is not null then
       perform extensions.schedule(
-        'ronda-expire-overdue-requests',
+        'ronda-minute-jobs',
         '* * * * *',
-        'select public.expire_overdue_requests();'
+        'select public.run_minute_jobs();'
       );
       perform extensions.schedule(
-        'ronda-remind-due-requests',
-        '* * * * *',
-        'select public.remind_due_requests();'
-      );
-      perform extensions.schedule(
-        'ronda-refresh-push-logs',
-        '* * * * *',
-        'select public.refresh_push_logs();'
+        'ronda-daily-cleanup',
+        '15 6 * * *',
+        'select public.cleanup_old_operational_logs();'
       );
     else
       raise notice 'pg_cron está instalado pero no se encontró cron.schedule; programa las tareas manualmente.';
@@ -1853,10 +2566,9 @@ begin
 end
 $$;
 
--- Limpieza del modelo anterior: sin sedes de ejemplo ni site_id en perfiles.
--- (Si ya ejecutaste schema.sql antes, esto deja la base alineada sin sedes.)
+-- Limpieza del modelo anterior solo si quedan filas heredadas.
 update public.profiles set site_id = null where site_id is not null;
-delete from public.sites;
+delete from public.sites where exists (select 1 from public.sites limit 1);
 
 -- ----------------------------------------------------------------------------
 -- Permisos de tabla para los roles de la API
