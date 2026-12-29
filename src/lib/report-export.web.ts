@@ -47,6 +47,7 @@ export async function exportHistoryReport(
       'El navegador bloqueó la ventana de impresión. Permite las ventanas emergentes para exportar el PDF.',
     );
   }
+  printWindow.opener = null;
 
   printWindow.document.open();
   printWindow.document.write(buildHistoryHtml(report));

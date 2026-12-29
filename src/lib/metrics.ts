@@ -233,7 +233,9 @@ export function computeCheckinMetrics(
 
     const isRequested = checkin.source === 'request' || Boolean(checkin.requestId);
     const info = checkin.requestInfo ?? null;
-    const submittedMs = new Date(checkin.createdAt).getTime();
+    const effectiveMs = new Date(
+      checkin.locationCapturedAt ?? checkin.createdAt,
+    ).getTime();
     const dueMs = info?.dueAt ? new Date(info.dueAt).getTime() : null;
     const requestedMs = info?.createdAt ? new Date(info.createdAt).getTime() : null;
 
@@ -241,7 +243,7 @@ export function computeCheckinMetrics(
       acc.requested += 1;
       requested += 1;
       if (dueMs !== null && Number.isFinite(dueMs)) {
-        if (submittedMs <= dueMs) {
+        if (effectiveMs <= dueMs) {
           acc.onTime += 1;
           onTime += 1;
         } else {
@@ -250,7 +252,7 @@ export function computeCheckinMetrics(
         }
       }
       if (requestedMs !== null && Number.isFinite(requestedMs)) {
-        const minutes = Math.max(0, (submittedMs - requestedMs) / 60_000);
+        const minutes = Math.max(0, (effectiveMs - requestedMs) / 60_000);
         if (Number.isFinite(minutes)) {
           acc.responseMinutes.push(minutes);
           responseMinutes.push(minutes);

@@ -102,7 +102,9 @@ export function buildHistoryReport({
       workerMeta?.username ||
       (checkin.employeeId === employee.id ? employee.username : '');
     const requested = checkin.source === 'request' || Boolean(checkin.requestId);
-    const submittedMs = new Date(checkin.createdAt).getTime();
+    const effectiveMs = new Date(
+      checkin.locationCapturedAt ?? checkin.createdAt,
+    ).getTime();
     const requestedAt = info?.createdAt ?? null;
     const dueAt = info?.dueAt ?? null;
     const requestedMs = requestedAt ? new Date(requestedAt).getTime() : null;
@@ -110,7 +112,7 @@ export function buildHistoryReport({
 
     const withinWindow =
       requested && dueMs !== null && Number.isFinite(dueMs)
-        ? submittedMs <= dueMs
+        ? effectiveMs <= dueMs
         : null;
     const assignedMinutes =
       requestedMs !== null &&
@@ -121,7 +123,7 @@ export function buildHistoryReport({
         : null;
     const responseMinutes =
       requestedMs !== null && Number.isFinite(requestedMs)
-        ? Math.max(0, Math.round((submittedMs - requestedMs) / 60_000))
+        ? Math.max(0, Math.round((effectiveMs - requestedMs) / 60_000))
         : null;
 
     const workerNote = checkin.note?.trim() ? checkin.note.trim() : null;
@@ -221,9 +223,19 @@ function sourceLabel(row: HistoryReportRow): string {
 /*                                    CSV                                     */
 /* -------------------------------------------------------------------------- */
 
+/** Neutraliza prefijos de fórmulas de Excel (=, +, -, @, tab, CR) en texto libre. */
+export function sanitizeCsvFormula(text: string): string {
+  if (!text) return text;
+  // Permite coordenadas o números negativos puros (ej. -73,112543 o -12.5).
+  if (/^-\d+([.,]\d+)?$/.test(text.trim())) return text;
+  if (/^[=+\-@\t\r]/.test(text)) return `'${text}`;
+  return text;
+}
+
 function csvCell(value: string): string {
-  const needsQuotes = /[";\r\n]/.test(value);
-  const escaped = value.replace(/"/g, '""');
+  const safe = sanitizeCsvFormula(value);
+  const needsQuotes = /[";\r\n]/.test(safe);
+  const escaped = safe.replace(/"/g, '""');
   return needsQuotes ? `"${escaped}"` : escaped;
 }
 
@@ -586,5 +598,5 @@ export function reportFilename(report: HistoryReport, format: ExportFormat): str
       : usernameSlug(report.employee.username) || 'trabajador';
   const date = parseDate(report.generatedAt) ?? new Date();
   const stamp = `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
-  return `ronda-historial-${slug}-${stamp}.${format}`;
+  return `geotrack-historial-${slug}-${stamp}.${format}`;
 }
