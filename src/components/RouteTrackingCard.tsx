@@ -10,12 +10,14 @@ import {
   trackingReasonLabel,
   trackingReasonTone,
 } from '@/lib/routes';
+import { getWorkdayStatus } from '@/lib/workday';
 import { colors, hud, radius, spacing, typography } from '@/theme';
 
 /**
  * Tarjeta persistente del trabajador con el estado del rastreo continuo del
  * recorrido diario: activo, permiso faltante (con acciones para concederlo) y
- * estado del recordatorio diario de las 7:30 a. m.
+ * estado del recordatorio diario de las 7:30 a. m. El trayecto se registra
+ * solo de 7:30 a. m. a 4:45 p. m. (hora local).
  */
 export function RouteTrackingCard() {
   const {
@@ -58,20 +60,43 @@ export function RouteTrackingCard() {
   }
 
   const active = tracking.active;
-  const tone = active ? 'success' : trackingReasonTone(tracking.reason);
-  const title = active ? 'Recorrido activo' : trackingReasonLabel(tracking.reason);
-  const hint = trackingReasonHint(tracking.reason);
-  const borderColor = active
+  const workday = getWorkdayStatus(new Date(), { active });
+  const recordingNow = active && workday.inWindow;
+  const waiting = active && !workday.inWindow;
+  const tone = recordingNow
+    ? 'success'
+    : waiting
+      ? 'info'
+      : trackingReasonTone(tracking.reason);
+  const title = recordingNow
+    ? 'Recorrido activo'
+    : waiting
+      ? workday.phase === 'before'
+        ? 'Rastreo listo · fuera de horario'
+        : 'Rastreo en espera · fuera de horario'
+      : trackingReasonLabel(tracking.reason);
+  const hint = waiting ? workday.detail : trackingReasonHint(tracking.reason);
+  const borderColor = recordingNow
     ? 'rgba(45, 240, 181, 0.38)'
-    : tone === 'danger'
-      ? 'rgba(248, 113, 113, 0.4)'
-      : 'rgba(251, 191, 36, 0.4)';
-  const iconColor = active ? colors.primary : tone === 'danger' ? colors.danger : colors.warning;
-  const iconBg = active
+    : waiting
+      ? 'rgba(77, 184, 255, 0.38)'
+      : tone === 'danger'
+        ? 'rgba(248, 113, 113, 0.4)'
+        : 'rgba(251, 191, 36, 0.4)';
+  const iconColor = recordingNow
+    ? colors.primary
+    : waiting
+      ? colors.info
+      : tone === 'danger'
+        ? colors.danger
+        : colors.warning;
+  const iconBg = recordingNow
     ? colors.primarySoft
-    : tone === 'danger'
-      ? colors.dangerSoft
-      : colors.warningSoft;
+    : waiting
+      ? colors.infoSoft
+      : tone === 'danger'
+        ? colors.dangerSoft
+        : colors.warningSoft;
 
   const handleEnable = async () => {
     setEnabling(true);
@@ -115,14 +140,16 @@ export function RouteTrackingCard() {
             { backgroundColor: iconBg, borderColor: `${iconColor}44` },
           ]}
         >
-          {active ? (
+          {recordingNow ? (
             <PulseDot color={colors.primary} size={6} />
           ) : (
             <Ionicons
               name={
-                tracking.reason === 'location_services_off'
-                  ? 'location-outline'
-                  : 'warning-outline'
+                waiting
+                  ? 'moon-outline'
+                  : tracking.reason === 'location_services_off'
+                    ? 'location-outline'
+                    : 'warning-outline'
               }
               size={20}
               color={iconColor}
@@ -134,20 +161,37 @@ export function RouteTrackingCard() {
           <Text
             style={[
               styles.title,
-              { color: active ? colors.text : iconColor },
+              { color: recordingNow ? colors.text : iconColor },
             ]}
           >
             {title}
           </Text>
         </View>
         <Badge
-          label={active ? 'En vivo' : 'Inactivo'}
-          tone={active ? 'success' : tone === 'danger' ? 'danger' : 'warning'}
-          icon={active ? 'radio-outline' : 'pause-outline'}
+          label={recordingNow ? 'En vivo' : waiting ? 'Fuera de horario' : 'Inactivo'}
+          tone={
+            recordingNow
+              ? 'success'
+              : waiting
+                ? 'info'
+                : tone === 'danger'
+                  ? 'danger'
+                  : 'warning'
+          }
+          icon={recordingNow ? 'radio-outline' : waiting ? 'moon-outline' : 'pause-outline'}
         />
       </View>
 
       <Text style={styles.hint}>{hint}</Text>
+      {tracking.reminderScheduled ? (
+        <View style={styles.reminderPlan}>
+          <Ionicons name="notifications-outline" size={13} color={colors.info} />
+          <Text style={styles.reminderPlanText}>
+            Avisos del día: 7:30 inicio · 7:45 si el rastreo sigue inactivo · 4:30
+            cierre · 5:00 resumen.
+          </Text>
+        </View>
+      ) : null}
 
       {active ? (
         <View style={styles.telemetryGrid}>
@@ -250,7 +294,7 @@ export function RouteTrackingCard() {
             <Text style={styles.reminderText}>
               {tracking.reminderScheduled
                 ? ''
-                : 'Activa las notificaciones para recibir el saludo de las 7:30 a. m. y los avisos de solicitudes.'}
+                : 'Activa las notificaciones para recibir el saludo de las 7:30 a. m., el aviso si el rastreo sigue inactivo a las 7:45, el pre-cierre de las 4:30 p. m., el resumen del día y las solicitudes.'}
             </Text>
           </View>
           <Button
@@ -341,6 +385,17 @@ const styles = StyleSheet.create({
     color: colors.textSoft,
     fontSize: typography.small,
     lineHeight: 19,
+  },
+  reminderPlan: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 6,
+  },
+  reminderPlanText: {
+    flex: 1,
+    color: colors.muted,
+    fontSize: typography.tiny,
+    lineHeight: 16,
   },
   telemetryGrid: {
     flexDirection: 'row',

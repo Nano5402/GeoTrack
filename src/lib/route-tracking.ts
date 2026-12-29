@@ -8,7 +8,12 @@ import { Platform } from 'react-native';
 
 import { haversineMeters } from './geo';
 import {
+  DAILY_ROUTE_END_MINUTE,
+  DAILY_ROUTE_START_MINUTE,
+  DAILY_ROUTE_WINDOW_LABEL,
+  isWithinDailyRouteWindow,
   localDateKey,
+  localMinuteOfDay,
   MAX_ROUTE_POINT_ACCURACY_M,
   trackingReasonLabel,
 } from './routes';
@@ -28,6 +33,9 @@ import type {
  * - Cada lectura válida (cada ~30 s / 30 m) se guarda en una cola local
  *   idempotente y se sube a `location_points`; si no hay red, la cola se
  *   vacía sola en el siguiente intento.
+ * - El recorrido solo se registra en el horario laboral (7:30 a. m. a
+ *   4:45 p. m., hora local del teléfono); las lecturas fuera de ese horario se
+ *   descartan antes de entrar a la cola o subirse.
  * - El recordatorio diario de las 7:30 a. m. es una notificación local amable:
  *   el rastreo continúa aunque el trabajador no abra la app.
  */
@@ -44,13 +52,38 @@ const ACTIVE_USER_KEY = 'ronda.route.activeUser';
 const LAST_POINT_KEY_PREFIX = 'ronda.route.lastPoint.';
 const LAST_ANCHOR_KEY_PREFIX = 'ronda.route.anchor.';
 const TASK_CONFIG_VERSION_KEY = 'ronda.route.taskConfigVersion';
-const CURRENT_TASK_CONFIG_VERSION = 'v2-street-15s-18m';
+const POWER_MODE_KEY = 'ronda.route.powerMode';
+const CURRENT_TASK_CONFIG_VERSION = 'v4-adaptive-power-0730-1645';
+const IDLE_ROUTE_INTERVAL_MS = 15 * 60_000;
+const IDLE_ROUTE_DISTANCE_M = 400;
 const STATIONARY_HEARTBEAT_MS = 15 * 60_000;
 const MIN_CAPTURE_DISPLACEMENT_M = 20;
 const QUEUE_KEY_PREFIX = 'ronda.route.pending.';
 const REMINDER_ID_KEY = 'ronda.route.reminderId';
 const MAX_QUEUED_POINTS = 8000;
 const UPLOAD_BATCH_SIZE = 100;
+
+type RoutePowerMode = 'active' | 'idle';
+
+function desiredRoutePowerMode(now: Date = new Date()): RoutePowerMode {
+  const minute = localMinuteOfDay(now);
+  // Activamos alta precisión 10 min antes de las 7:30 a. m. hasta 5 min tras las 4:45 p. m.
+  return minute >= DAILY_ROUTE_START_MINUTE - 10 && minute <= DAILY_ROUTE_END_MINUTE + 5
+    ? 'active'
+    : 'idle';
+}
+
+let routeQueueMutex: Promise<void> = Promise.resolve();
+
+/** Serializa todas las mutaciones de la cola GPS en AsyncStorage. */
+function withRouteQueueLock<T>(task: () => Promise<T>): Promise<T> {
+  const next = routeQueueMutex.then(task, task);
+  routeQueueMutex = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  return next;
+}
 
 export type PendingRoutePoint = NewLocationPointInput & {
   queuedAt: string;
@@ -159,7 +192,7 @@ async function readRouteQueue(employeeId: string): Promise<PendingRoutePoint[]> 
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
+    const valid = parsed.filter(
       (item): item is PendingRoutePoint =>
         Boolean(item) &&
         typeof item.clientId === 'string' &&
@@ -168,6 +201,9 @@ async function readRouteQueue(employeeId: string): Promise<PendingRoutePoint[]> 
         Number.isFinite(item.longitude) &&
         Number.isFinite(item.accuracyM),
     );
+    // Descarta puntos encolados por versiones anteriores fuera del horario.
+    const inWindow = valid.filter((item) => isWithinDailyRouteWindow(item.capturedAt));
+    return inWindow;
   } catch (error) {
     console.warn('No se pudo leer la cola de puntos del recorrido:', error);
     return [];
@@ -187,23 +223,30 @@ async function appendRoutePoints(
   points: PendingRoutePoint[],
 ): Promise<void> {
   if (points.length === 0) return;
-  const current = await readRouteQueue(employeeId);
-  const known = new Set(current.map((item) => item.clientId));
-  const additions = points.filter((point) => !known.has(point.clientId));
-  if (additions.length === 0) return;
-  const merged = [...current, ...additions];
-  const trimmed =
-    merged.length > MAX_QUEUED_POINTS
-      ? merged.slice(merged.length - MAX_QUEUED_POINTS)
-      : merged;
-  await writeRouteQueue(employeeId, trimmed);
+  return withRouteQueueLock(async () => {
+    const current = await readRouteQueue(employeeId);
+    const known = new Set(current.map((item) => item.clientId));
+    const additions = points.filter(
+      (point) =>
+        !known.has(point.clientId) && isWithinDailyRouteWindow(point.capturedAt),
+    );
+    if (additions.length === 0) return;
+    const merged = [...current, ...additions];
+    const trimmed =
+      merged.length > MAX_QUEUED_POINTS
+        ? merged.slice(merged.length - MAX_QUEUED_POINTS)
+        : merged;
+    await writeRouteQueue(employeeId, trimmed);
+  });
 }
 
 async function removeQueuedPoints(employeeId: string, ids: Set<string>): Promise<void> {
   if (ids.size === 0) return;
-  const current = await readRouteQueue(employeeId);
-  const next = current.filter((item) => !ids.has(item.clientId));
-  if (next.length !== current.length) await writeRouteQueue(employeeId, next);
+  return withRouteQueueLock(async () => {
+    const current = await readRouteQueue(employeeId);
+    const next = current.filter((item) => !ids.has(item.clientId));
+    if (next.length !== current.length) await writeRouteQueue(employeeId, next);
+  });
 }
 
 function errorMessage(error: unknown): string {
@@ -226,62 +269,91 @@ function isPermanentPointError(message: string): boolean {
     normalized.includes('no es válida') ||
     normalized.includes('no es valida') ||
     normalized.includes('no existe') ||
+    normalized.includes('demasiado antiguo') ||
     normalized.includes('invalid input syntax') ||
     normalized.includes('violates check constraint')
   );
 }
 
-let flushingPromise: Promise<number> | null = null;
+const flushingByEmployee = new Map<string, Promise<number>>();
+
+function toRemotePayload(point: PendingRoutePoint): NewLocationPointInput {
+  return {
+    clientId: point.clientId,
+    latitude: point.latitude,
+    longitude: point.longitude,
+    accuracyM: point.accuracyM,
+    capturedAt: point.capturedAt,
+  };
+}
 
 /**
- * Sube en lotes los puntos pendientes del trabajador. Devuelve cuántos se
- * enviaron. Los lotes con error de red se dejan para el siguiente intento.
+ * Sube en lotes los puntos pendientes del trabajador. Si un lote falla por un
+ * único punto inválido, aísla el punto defectuoso para no perder los demás.
  */
 export async function flushRouteQueue(employeeId: string): Promise<number> {
   if (!employeeId) return 0;
-  if (flushingPromise) return flushingPromise;
+  const active = flushingByEmployee.get(employeeId);
+  if (active) return active;
 
-  flushingPromise = (async () => {
+  const task = (async () => {
     let uploaded = 0;
     try {
-      const snapshot = await readRouteQueue(employeeId);
-      for (let index = 0; index < snapshot.length; index += UPLOAD_BATCH_SIZE) {
-        const batch = snapshot.slice(index, index + UPLOAD_BATCH_SIZE);
-        const ids = new Set(batch.map((point) => point.clientId));
-        try {
-          await uploadLocationPointsRemote(
-            employeeId,
-            batch.map((point) => ({
-              clientId: point.clientId,
-              latitude: point.latitude,
-              longitude: point.longitude,
-              accuracyM: point.accuracyM,
-              capturedAt: point.capturedAt,
-            })),
-          );
-          uploaded += batch.length;
-          await removeQueuedPoints(employeeId, ids);
-        } catch (error) {
-          const message = errorMessage(error);
-          if (isPermanentPointError(message)) {
-            console.warn('Punto de recorrido rechazado y descartado:', message);
+      for (let pass = 0; pass < 3; pass += 1) {
+        const snapshot = await withRouteQueueLock(() => readRouteQueue(employeeId));
+        if (snapshot.length === 0) break;
+        let haltedByNetwork = false;
+
+        for (let index = 0; index < snapshot.length; index += UPLOAD_BATCH_SIZE) {
+          const batch = snapshot.slice(index, index + UPLOAD_BATCH_SIZE);
+          const ids = new Set(batch.map((point) => point.clientId));
+          try {
+            await uploadLocationPointsRemote(
+              employeeId,
+              batch.map(toRemotePayload),
+            );
+            uploaded += batch.length;
             await removeQueuedPoints(employeeId, ids);
-            continue;
+          } catch (error) {
+            const message = errorMessage(error);
+            if (!isPermanentPointError(message)) {
+              haltedByNetwork = true;
+              break;
+            }
+            // Aislamos individualmente el punto rechazado para salvar los válidos del lote.
+            for (const single of batch) {
+              try {
+                await uploadLocationPointsRemote(employeeId, [toRemotePayload(single)]);
+                uploaded += 1;
+                await removeQueuedPoints(employeeId, new Set([single.clientId]));
+              } catch (singleErr) {
+                const singleMsg = errorMessage(singleErr);
+                if (isPermanentPointError(singleMsg)) {
+                  console.warn('Punto de recorrido inválido descartado:', singleMsg);
+                  await removeQueuedPoints(employeeId, new Set([single.clientId]));
+                } else {
+                  haltedByNetwork = true;
+                  break;
+                }
+              }
+            }
+            if (haltedByNetwork) break;
           }
-          // Red o sesión: conservamos este lote y los siguientes.
-          break;
         }
+
+        if (haltedByNetwork) break;
       }
       return uploaded;
     } catch (error) {
       console.warn('No se pudo vaciar la cola del recorrido:', error);
       return uploaded;
     } finally {
-      flushingPromise = null;
+      flushingByEmployee.delete(employeeId);
     }
   })();
 
-  return flushingPromise;
+  flushingByEmployee.set(employeeId, task);
+  return task;
 }
 
 export async function getPendingRoutePointCount(employeeId: string): Promise<number> {
@@ -337,6 +409,8 @@ function locationToPoint(location: Location.LocationObject): PendingRoutePoint |
   if (capturedMs > now + 4 * 60_000) capturedMs = now;
   // Lecturas buffereadas muy antiguas no aportan al recorrido del día.
   if (now - capturedMs > 48 * 60 * 60_000) return null;
+  // Solo se registra trayecto dentro del horario laboral (07:30–16:45 local).
+  if (!isWithinDailyRouteWindow(capturedMs)) return null;
 
   return {
     clientId: routePointClientId(capturedMs, latitude, longitude),
@@ -411,6 +485,7 @@ async function handleLocationTask(locations: Location.LocationObject[] | undefin
     }
   }
   await flushRouteQueue(employeeId);
+  await syncTaskPowerProfile().catch(() => undefined);
 }
 
 TaskManager.defineTask<{ locations?: Location.LocationObject[] }>(
@@ -549,21 +624,81 @@ export async function getRouteTrackingSnapshot(
   return buildTrackingSnapshot(employeeId);
 }
 
-const TASK_OPTIONS: Location.LocationTaskOptions = {
-  accuracy: Location.Accuracy.High,
-  timeInterval: ROUTE_INTERVAL_MS,
-  distanceInterval: ROUTE_DISTANCE_M,
-  deferredUpdatesInterval: ROUTE_INTERVAL_MS,
-  activityType: Location.ActivityType.Other,
-  pausesUpdatesAutomatically: false,
-  showsBackgroundLocationIndicator: true,
-  foregroundService: {
-    notificationTitle: 'GeoTrack está registrando tu recorrido',
-    notificationBody: 'Tu recorrido diario se guarda para el administrador.',
-    notificationColor: '#2DF0B5',
-    killServiceOnDestroy: false,
-  },
-};
+function buildTaskOptions(mode: RoutePowerMode): Location.LocationTaskOptions {
+  if (mode === 'idle') {
+    return {
+      accuracy: Location.Accuracy.Low,
+      timeInterval: IDLE_ROUTE_INTERVAL_MS,
+      distanceInterval: IDLE_ROUTE_DISTANCE_M,
+      deferredUpdatesInterval: IDLE_ROUTE_INTERVAL_MS,
+      activityType: Location.ActivityType.Other,
+      pausesUpdatesAutomatically: true,
+      showsBackgroundLocationIndicator: false,
+      foregroundService: {
+        notificationTitle: 'GeoTrack · en espera fuera de horario',
+        notificationBody: `El registro GPS se reanuda automáticamente (${DAILY_ROUTE_WINDOW_LABEL})`,
+        notificationColor: '#2DF0B5',
+        killServiceOnDestroy: false,
+      },
+    };
+  }
+  return {
+    accuracy: Location.Accuracy.High,
+    timeInterval: ROUTE_INTERVAL_MS,
+    distanceInterval: ROUTE_DISTANCE_M,
+    deferredUpdatesInterval: ROUTE_INTERVAL_MS,
+    activityType: Location.ActivityType.Other,
+    pausesUpdatesAutomatically: false,
+    showsBackgroundLocationIndicator: true,
+    foregroundService: {
+      notificationTitle: 'GeoTrack · recorrido diario',
+      notificationBody: `Horario de registro: ${DAILY_ROUTE_WINDOW_LABEL}`,
+      notificationColor: '#2DF0B5',
+      killServiceOnDestroy: false,
+    },
+  };
+}
+
+let powerSyncInFlight = false;
+
+/**
+ * Conmuta entre alta precisión (15 s / 18 m en horario laboral) y bajo consumo
+ * (cada 15 min / 400 m fuera de horario) para ahorrar batería de noche y fines
+ * de semana sin perder el arranque automático a las 7:30 a. m.
+ */
+async function syncTaskPowerProfile(): Promise<void> {
+  if (!isSupportedPlatform() || powerSyncInFlight) return;
+  powerSyncInFlight = true;
+  try {
+    const registered = await TaskManager.isTaskRegisteredAsync(
+      ROUTE_LOCATION_TASK,
+    ).catch(() => false);
+    if (!registered) return;
+
+    const desired = desiredRoutePowerMode();
+    const [storedMode, storedVersion] = await Promise.all([
+      AsyncStorage.getItem(POWER_MODE_KEY).catch(() => null),
+      AsyncStorage.getItem(TASK_CONFIG_VERSION_KEY).catch(() => null),
+    ]);
+    if (storedMode === desired && storedVersion === CURRENT_TASK_CONFIG_VERSION) {
+      return;
+    }
+
+    await Location.startLocationUpdatesAsync(
+      ROUTE_LOCATION_TASK,
+      buildTaskOptions(desired),
+    );
+    await Promise.all([
+      AsyncStorage.setItem(POWER_MODE_KEY, desired).catch(() => undefined),
+      AsyncStorage.setItem(
+        TASK_CONFIG_VERSION_KEY,
+        CURRENT_TASK_CONFIG_VERSION,
+      ).catch(() => undefined),
+    ]);
+  } finally {
+    powerSyncInFlight = false;
+  }
+}
 
 export async function setActiveRouteTrackingUser(employeeId: string): Promise<void> {
   await AsyncStorage.setItem(ACTIVE_USER_KEY, employeeId).catch(() => undefined);
@@ -619,21 +754,34 @@ export async function startRouteTracking(
       });
     }
 
-    const [alreadyRegistered, storedConfigVersion] = await Promise.all([
-      TaskManager.isTaskRegisteredAsync(ROUTE_LOCATION_TASK).catch(() => false),
-      AsyncStorage.getItem(TASK_CONFIG_VERSION_KEY).catch(() => null),
-    ]);
-    if (!alreadyRegistered || storedConfigVersion !== CURRENT_TASK_CONFIG_VERSION) {
-      if (alreadyRegistered) {
+    const desiredMode = desiredRoutePowerMode();
+    const [alreadyRegistered, storedConfigVersion, storedPowerMode] =
+      await Promise.all([
+        TaskManager.isTaskRegisteredAsync(ROUTE_LOCATION_TASK).catch(() => false),
+        AsyncStorage.getItem(TASK_CONFIG_VERSION_KEY).catch(() => null),
+        AsyncStorage.getItem(POWER_MODE_KEY).catch(() => null),
+      ]);
+    if (
+      !alreadyRegistered ||
+      storedConfigVersion !== CURRENT_TASK_CONFIG_VERSION ||
+      storedPowerMode !== desiredMode
+    ) {
+      if (alreadyRegistered && storedConfigVersion !== CURRENT_TASK_CONFIG_VERSION) {
         await Location.stopLocationUpdatesAsync(ROUTE_LOCATION_TASK).catch(
           () => undefined,
         );
       }
-      await Location.startLocationUpdatesAsync(ROUTE_LOCATION_TASK, TASK_OPTIONS);
-      await AsyncStorage.setItem(
-        TASK_CONFIG_VERSION_KEY,
-        CURRENT_TASK_CONFIG_VERSION,
-      ).catch(() => undefined);
+      await Location.startLocationUpdatesAsync(
+        ROUTE_LOCATION_TASK,
+        buildTaskOptions(desiredMode),
+      );
+      await Promise.all([
+        AsyncStorage.setItem(
+          TASK_CONFIG_VERSION_KEY,
+          CURRENT_TASK_CONFIG_VERSION,
+        ).catch(() => undefined),
+        AsyncStorage.setItem(POWER_MODE_KEY, desiredMode).catch(() => undefined),
+      ]);
     }
     return buildTrackingSnapshot(employeeId);
   } catch (error) {
@@ -660,6 +808,7 @@ export async function stopRouteTracking(): Promise<void> {
       console.warn('No se pudo detener la tarea de recorrido:', error);
     }
   }
+  await AsyncStorage.removeItem(POWER_MODE_KEY).catch(() => undefined);
   await clearActiveRouteTrackingUser();
 }
 
@@ -676,8 +825,9 @@ export type ReminderResult = {
 async function configureReminderChannel(): Promise<void> {
   if (Platform.OS !== 'android') return;
   await Notifications.setNotificationChannelAsync(REMINDER_CHANNEL_ID, {
-    name: 'Recordatorio diario',
-    description: 'Aviso amable a las 7:30 a. m. para abrir GeoTrack e iniciar el día.',
+    name: 'Recordatorios del recorrido',
+    description:
+      'Avisos amables del recorrido diario: inicio, rastreo inactivo, cierre y resumen.',
     importance: AndroidImportance.DEFAULT,
     lightColor: '#2DF0B5',
     lockscreenVisibility: AndroidNotificationVisibility.PUBLIC,

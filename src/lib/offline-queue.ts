@@ -26,6 +26,18 @@ function storageKey(profileId: string): string {
   return `${QUEUE_PREFIX}${profileId}`;
 }
 
+let queueMutex: Promise<void> = Promise.resolve();
+
+/** Serializa lecturas-modificaciones-escrituras en AsyncStorage para evitar pérdidas por carrera. */
+function withQueueLock<T>(task: () => Promise<T>): Promise<T> {
+  const next = queueMutex.then(task, task);
+  queueMutex = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  return next;
+}
+
 /** UUID v4 con respaldo si el entorno no expone crypto.randomUUID. */
 export function createClientId(): string {
   const cryptoApi = (globalThis as { crypto?: Crypto }).crypto;
@@ -85,7 +97,16 @@ async function persistPendingPhoto(uri: string, clientId: string): Promise<strin
     }
     const destination = new File(directory, `${clientId}.jpg`);
     if (destination.exists) destination.delete();
-    await new File(uri).copy(destination);
+    const sourceFile = new File(uri);
+    await sourceFile.copy(destination);
+    // Si el origen era un archivo temporal en caché, lo limpiamos tras copiarlo.
+    if (uri.includes(Paths.cache.uri) && !uri.includes(PENDING_PHOTO_DIR)) {
+      try {
+        if (sourceFile.exists) sourceFile.delete();
+      } catch {
+        // Ignorar si ya fue limpiado por el sistema.
+      }
+    }
     return destination.uri;
   } catch (error) {
     console.warn('No se pudo conservar la foto pendiente:', error);
@@ -108,28 +129,34 @@ export async function enqueuePendingCheckin(
   input: NewCheckinInput,
   lastError?: string | null,
 ): Promise<PendingCheckin> {
-  const items = await readQueue(profileId);
-  const id = input.clientId?.trim() || createClientId();
-  const existingIndex = items.findIndex((item) => item.id === id);
-  const photoUri = existingIndex >= 0 ? items[existingIndex].input.photoUri : await persistPendingPhoto(input.photoUri, id);
+  return withQueueLock(async () => {
+    const items = await readQueue(profileId);
+    const id = input.clientId?.trim() || createClientId();
+    const existingIndex = items.findIndex((item) => item.id === id);
+    const photoUri =
+      existingIndex >= 0
+        ? items[existingIndex].input.photoUri
+        : await persistPendingPhoto(input.photoUri, id);
 
-  const entry: PendingCheckin = {
-    id,
-    input: {
-      ...input,
-      clientId: id,
-      photoUri,
-    },
-    createdAt: existingIndex >= 0 ? items[existingIndex].createdAt : new Date().toISOString(),
-    attempts: (existingIndex >= 0 ? items[existingIndex].attempts : 0) + 1,
-    lastError: lastError ?? null,
-  };
+    const entry: PendingCheckin = {
+      id,
+      input: {
+        ...input,
+        clientId: id,
+        photoUri,
+      },
+      createdAt:
+        existingIndex >= 0 ? items[existingIndex].createdAt : new Date().toISOString(),
+      attempts: (existingIndex >= 0 ? items[existingIndex].attempts : 0) + 1,
+      lastError: lastError ?? null,
+    };
 
-  if (existingIndex >= 0) items[existingIndex] = entry;
-  else items.push(entry);
+    if (existingIndex >= 0) items[existingIndex] = entry;
+    else items.push(entry);
 
-  await writeQueue(profileId, items);
-  return entry;
+    await writeQueue(profileId, items);
+    return entry;
+  });
 }
 
 export async function markPendingAttempt(
@@ -137,30 +164,36 @@ export async function markPendingAttempt(
   id: string,
   error: string,
 ): Promise<void> {
-  const items = await readQueue(profileId);
-  const index = items.findIndex((item) => item.id === id);
-  if (index < 0) return;
-  items[index] = {
-    ...items[index],
-    attempts: items[index].attempts + 1,
-    lastError: error,
-  };
-  await writeQueue(profileId, items);
+  return withQueueLock(async () => {
+    const items = await readQueue(profileId);
+    const index = items.findIndex((item) => item.id === id);
+    if (index < 0) return;
+    items[index] = {
+      ...items[index],
+      attempts: items[index].attempts + 1,
+      lastError: error,
+    };
+    await writeQueue(profileId, items);
+  });
 }
 
 export async function removePendingCheckin(
   profileId: string,
   id: string,
 ): Promise<void> {
-  const items = await readQueue(profileId);
-  const target = items.find((item) => item.id === id);
-  if (target) deletePendingPhoto(target.input.photoUri);
-  const next = items.filter((item) => item.id !== id);
-  await writeQueue(profileId, next);
+  return withQueueLock(async () => {
+    const items = await readQueue(profileId);
+    const target = items.find((item) => item.id === id);
+    if (target) deletePendingPhoto(target.input.photoUri);
+    const next = items.filter((item) => item.id !== id);
+    await writeQueue(profileId, next);
+  });
 }
 
 export async function clearPendingCheckins(profileId: string): Promise<void> {
-  const items = await readQueue(profileId);
-  for (const item of items) deletePendingPhoto(item.input.photoUri);
-  await AsyncStorage.removeItem(storageKey(profileId)).catch(() => undefined);
+  return withQueueLock(async () => {
+    const items = await readQueue(profileId);
+    for (const item of items) deletePendingPhoto(item.input.photoUri);
+    await AsyncStorage.removeItem(storageKey(profileId)).catch(() => undefined);
+  });
 }
