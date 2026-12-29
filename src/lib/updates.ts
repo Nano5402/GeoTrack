@@ -7,6 +7,7 @@ import Constants from 'expo-constants';
  */
 export type ReleaseManifest = {
   version: string;
+  versionCode?: number;
   apkUrl?: string;
   notes?: string;
   publishedAt?: string;
@@ -14,6 +15,7 @@ export type ReleaseManifest = {
 
 export type ApkUpdate = {
   version: string;
+  versionCode?: number;
   apkUrl: string;
   notes: string | null;
 };
@@ -36,23 +38,30 @@ export function currentNativeBuild(): string {
   return Constants.nativeBuildVersion ?? '';
 }
 
-/** Compara versiones tipo "1.2.3". Devuelve > 0 si `a` es más nueva que `b`. */
+/** Compara versiones semánticas ("1.2.3", "1.2.3-beta.1"). Devuelve > 0 si `a` es más nueva que `b`. */
 export function compareVersions(a: string, b: string): number {
-  const parse = (value: string) =>
-    value
-      .trim()
-      .replace(/^v/i, '')
-      .split(/[.+-]/)
+  const splitPre = (value: string) => {
+    const clean = value.trim().replace(/^v/i, '').split('+')[0];
+    const dashIndex = clean.indexOf('-');
+    const core = (dashIndex === -1 ? clean : clean.slice(0, dashIndex))
+      .split('.')
       .map((part) => Number.parseInt(part, 10));
-  const left = parse(a);
-  const right = parse(b);
-  const length = Math.max(left.length, right.length);
+    const pre = dashIndex === -1 ? null : clean.slice(dashIndex + 1);
+    return { core, pre };
+  };
+  const left = splitPre(a);
+  const right = splitPre(b);
+  const length = Math.max(left.core.length, right.core.length);
   for (let index = 0; index < length; index += 1) {
-    const x = Number.isFinite(left[index]) ? left[index] : 0;
-    const y = Number.isFinite(right[index]) ? right[index] : 0;
+    const x = Number.isFinite(left.core[index]) ? left.core[index] : 0;
+    const y = Number.isFinite(right.core[index]) ? right.core[index] : 0;
     if (x !== y) return x - y;
   }
-  return 0;
+  if (left.pre === right.pre) return 0;
+  // Una versión estable ("1.2.0") es mayor que una pre-release ("1.2.0-beta.1").
+  if (left.pre === null) return 1;
+  if (right.pre === null) return -1;
+  return left.pre.localeCompare(right.pre, undefined, { numeric: true });
 }
 
 export async function fetchReleaseManifest(timeoutMs = 8000): Promise<ReleaseManifest> {
@@ -82,8 +91,12 @@ export async function fetchReleaseManifest(timeoutMs = 8000): Promise<ReleaseMan
       typeof raw.apkUrl === 'string' && /^https:\/\//i.test(raw.apkUrl.trim())
         ? raw.apkUrl.trim()
         : undefined;
+    const rawCode = Number(raw.versionCode);
+    const versionCode =
+      Number.isFinite(rawCode) && rawCode > 0 ? Math.trunc(rawCode) : undefined;
     return {
       version: raw.version.trim(),
+      versionCode,
       apkUrl,
       notes: typeof raw.notes === 'string' && raw.notes.trim() ? raw.notes.trim() : undefined,
       publishedAt: typeof raw.publishedAt === 'string' ? raw.publishedAt : undefined,
@@ -101,9 +114,21 @@ export async function fetchReleaseManifest(timeoutMs = 8000): Promise<ReleaseMan
 export async function checkAndroidApkUpdate(): Promise<ApkUpdate | null> {
   const manifest = await fetchReleaseManifest();
   if (!manifest.apkUrl) return null;
-  if (compareVersions(manifest.version, currentAppVersion()) <= 0) return null;
+  const cmp = compareVersions(manifest.version, currentAppVersion());
+  if (cmp < 0) return null;
+  if (cmp === 0) {
+    const installedCode = Number.parseInt(currentNativeBuild(), 10);
+    if (
+      !manifest.versionCode ||
+      !Number.isFinite(installedCode) ||
+      manifest.versionCode <= installedCode
+    ) {
+      return null;
+    }
+  }
   return {
     version: manifest.version,
+    versionCode: manifest.versionCode,
     apkUrl: manifest.apkUrl,
     notes: manifest.notes ?? null,
   };

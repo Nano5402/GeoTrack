@@ -66,6 +66,7 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
       if (ota.available) {
         return { found: { kind: 'ota', updateId: ota.updateId }, failed: false };
       }
+      if (ota.error) failed = true;
     } catch {
       failed = true;
     }
@@ -151,9 +152,12 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
         }
         try {
           await installApkFile(file);
-          // El instalador del sistema ya está abierto encima de la app.
+          // Forzamos nueva comprobación cuando el usuario regrese del instalador
+          // (p. ej. si Android le pidió habilitar «Instalar apps desconocidas»).
+          lastCheckRef.current = 0;
           setPrompt(null);
         } catch {
+          downloadedRef.current = null;
           // Si el instalador integrado no está disponible, abrimos la descarga en el navegador.
           await Linking.openURL(prompt.apkUrl);
           setPrompt(null);

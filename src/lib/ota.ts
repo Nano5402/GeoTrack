@@ -6,6 +6,8 @@ import { formatDateTime } from './geo';
 export type OtaCheckInfo = {
   available: boolean;
   updateId: string | null;
+  /** Motivo por el que no se pudo comprobar (null si se comprobó bien). */
+  error: string | null;
 };
 
 /**
@@ -14,18 +16,29 @@ export type OtaCheckInfo = {
  * mostrar su propio aviso antes de descargar y reiniciar.
  */
 export async function checkOtaUpdate(): Promise<OtaCheckInfo> {
-  if (!Updates.isEnabled) return { available: false, updateId: null };
+  if (!Updates.isEnabled) {
+    return {
+      available: false,
+      updateId: null,
+      error: 'Las actualizaciones OTA no están activas en este build.',
+    };
+  }
   try {
     const result = await Updates.checkForUpdateAsync();
-    if (!result.isAvailable) return { available: false, updateId: null };
+    if (!result.isAvailable) return { available: false, updateId: null, error: null };
     const manifestId =
       result.manifest && typeof result.manifest.id === 'string'
         ? result.manifest.id
         : null;
-    return { available: true, updateId: manifestId };
-  } catch {
-    // En desarrollo / Expo Go la comprobación no está disponible.
-    return { available: false, updateId: null };
+    return { available: true, updateId: manifestId, error: null };
+  } catch (error) {
+    const message =
+      error instanceof Error && error.message
+        ? error.message
+        : 'No se pudo consultar el servidor de actualizaciones.';
+    // En desarrollo / Expo Go o sin red la comprobación falla: lo exponemos
+    // para que la interfaz no diga «última versión» cuando en realidad falló.
+    return { available: false, updateId: null, error: message };
   }
 }
 
