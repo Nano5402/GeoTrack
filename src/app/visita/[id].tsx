@@ -1,10 +1,10 @@
 import { Ionicons } from '@expo/vector-icons';
-import { router, useLocalSearchParams } from 'expo-router';
+import { Image } from 'expo-image';
+import { Redirect, router, useLocalSearchParams } from 'expo-router';
 import { useState } from 'react';
 import { Linking, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { CheckinPhoto } from '@/components/CheckinRow';
 import { ConfirmSheet } from '@/components/ConfirmSheet';
 import { HudBackdrop } from '@/components/HudBackdrop';
 import { MapPreview } from '@/components/MapPreview';
@@ -25,6 +25,7 @@ import {
   formatDateTime,
   mapsUrl,
 } from '@/lib/geo';
+import { isApproximateAccuracy } from '@/lib/verification';
 import { colors, hud, radius, spacing, typography } from '@/theme';
 
 export default function CheckinDetailScreen() {
@@ -32,8 +33,11 @@ export default function CheckinDetailScreen() {
   const params = useLocalSearchParams<{ id?: string }>();
   const id = typeof params.id === 'string' ? params.id : undefined;
 
-  const { checkins, team, users, requests, profile, deleteCheckin } = useApp();
+  const { booting, checkins, team, users, requests, profile, deleteCheckin } =
+    useApp();
   const [deleteOpen, setDeleteOpen] = useState(false);
+
+  if (!booting && !profile) return <Redirect href="/login" />;
 
   const teamMember = team.find((member) => member.lastCheckin?.id === id);
   const checkin =
@@ -96,14 +100,21 @@ export default function CheckinDetailScreen() {
           <>
             {photo ? (
               <View style={styles.photoFrame}>
-                <CheckinPhoto uri={photo} height={340} />
-                <HudCorners size={15} inset={10} color={hud.bracketMint} />
-                <PhotoStamp
-                  capturedAt={checkin.locationCapturedAt ?? checkin.createdAt}
-                  latitude={checkin.latitude}
-                  longitude={checkin.longitude}
-                  accuracyM={checkin.accuracyM}
+                <Image
+                  source={{ uri: photo }}
+                  style={StyleSheet.absoluteFill}
+                  contentFit="cover"
+                  transition={200}
                 />
+                <HudCorners size={15} inset={10} color={hud.bracketMint} />
+                {!checkin.photoWatermarked ? (
+                  <PhotoStamp
+                    capturedAt={checkin.locationCapturedAt ?? checkin.createdAt}
+                    latitude={checkin.latitude}
+                    longitude={checkin.longitude}
+                    accuracyM={checkin.accuracyM}
+                  />
+                ) : null}
               </View>
             ) : (
               <View style={styles.photoPlaceholder}>
@@ -113,11 +124,19 @@ export default function CheckinDetailScreen() {
             )}
 
             <View style={styles.badges}>
-              <Badge
-                label="Ubicación verificada"
-                tone="success"
-                icon="checkmark-circle"
-              />
+              {isApproximateAccuracy(checkin.accuracyM) ? (
+                <Badge
+                  label="Ubicación aproximada"
+                  tone="warning"
+                  icon="alert-circle-outline"
+                />
+              ) : (
+                <Badge
+                  label="Ubicación verificada"
+                  tone="success"
+                  icon="checkmark-circle"
+                />
+              )}
               <Badge
                 label={checkin.source === 'request' ? 'Solicitud' : 'Envío manual'}
                 tone={checkin.source === 'request' ? 'info' : 'neutral'}
@@ -385,6 +404,10 @@ const styles = StyleSheet.create({
     gap: spacing.lg,
   },
   photoFrame: {
+    width: '100%',
+    maxWidth: 440,
+    alignSelf: 'center',
+    aspectRatio: 3 / 4,
     borderRadius: radius.lg,
     overflow: 'hidden',
     borderWidth: 1,

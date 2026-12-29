@@ -1,7 +1,7 @@
 import { Ionicons } from '@expo/vector-icons';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import { Image } from 'expo-image';
-import { router, useLocalSearchParams } from 'expo-router';
+import { Redirect, router, useLocalSearchParams } from 'expo-router';
 import { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
@@ -37,7 +37,7 @@ import {
 } from '@/hooks/useLocationSnapshot';
 import { hapticSuccess, hapticTap } from '@/lib/feedback';
 import { formatAccuracy, formatCoords, formatTime } from '@/lib/geo';
-import { optimizeCheckinPhoto } from '@/lib/images';
+import { deleteTempCacheFile, optimizeCheckinPhoto } from '@/lib/images';
 import { MAX_ACCURACY_M, MAX_CAPTURE_AGE_MS } from '@/lib/verification';
 import { colors, hud, radius, spacing, typography } from '@/theme';
 
@@ -49,7 +49,7 @@ export default function CheckinScreen() {
   const requestId =
     typeof params.requestId === 'string' ? params.requestId : undefined;
 
-  const { mode, profile, requests, submitCheckin } = useApp();
+  const { booting, mode, profile, requests, submitCheckin } = useApp();
 
   const isDemo = mode === 'demo';
   const request = requests.find((item) => item.id === requestId) ?? null;
@@ -104,8 +104,13 @@ export default function CheckinScreen() {
    * Así la evidencia y la posición quedan ligadas al mismo momento.
    */
   const applyPhotoWithLocation = async (uri: string): Promise<boolean> => {
-    const fresh = await refreshLocation();
+    const hasFreshReady =
+      snapshot.status === 'ready' &&
+      !snapshot.approximate &&
+      Date.now() - new Date(snapshot.capturedAt).getTime() <= 18_000;
+    const fresh = hasFreshReady ? snapshot : await refreshLocation({ quick: true });
     if (fresh.status !== 'ready') {
+      deleteTempCacheFile(uri);
       setCaptureError(locationFailureMessage(fresh));
       return false;
     }
@@ -130,6 +135,9 @@ export default function CheckinScreen() {
     try {
       const captured = await previewRef.current?.capture();
       if (captured) {
+        if (captured !== photo) {
+          deleteTempCacheFile(photo);
+        }
         setWatermarkedPhoto(captured);
         return captured;
       }
@@ -235,6 +243,9 @@ export default function CheckinScreen() {
   ];
 
   const current = titles[Math.min(step, 2)];
+
+  if (!booting && !profile) return <Redirect href="/login" />;
+  if (!booting && profile?.role === 'supervisor') return <Redirect href="/(tabs)" />;
 
   return (
     <View style={styles.root}>
@@ -418,14 +429,16 @@ export default function CheckinScreen() {
                     exactas al tomar la foto.
                   </Text>
                   <View style={styles.noticeActions}>
+                    {snapshot.canAskAgain !== false ? (
+                      <Button
+                        label="Permitir"
+                        onPress={() => void requestLocationPermission(refreshLocation)}
+                        style={styles.smallButton}
+                      />
+                    ) : null}
                     <Button
-                      label="Permitir"
-                      onPress={() => void requestLocationPermission(refreshLocation)}
-                      style={styles.smallButton}
-                    />
-                    <Button
-                      label="Ajustes"
-                      variant="ghost"
+                      label="Abrir ajustes"
+                      variant={snapshot.canAskAgain === false ? 'primary' : 'ghost'}
                       onPress={() => void Linking.openSettings()}
                       style={styles.smallButton}
                     />
@@ -575,7 +588,7 @@ export default function CheckinScreen() {
                   </View>
                   <Pressable
                     onPress={flipCamera}
-                    disabled={!cameraReady || capturing}
+                    disabled={capturing}
                     accessibilityRole="button"
                     accessibilityLabel={
                       facing === 'front'
@@ -584,7 +597,7 @@ export default function CheckinScreen() {
                     }
                     style={({ pressed }) => [
                       styles.flipButton,
-                      (!cameraReady || capturing) && { opacity: 0.5 },
+                      capturing && { opacity: 0.5 },
                       pressed && { opacity: 0.75 },
                     ]}
                   >
@@ -600,6 +613,11 @@ export default function CheckinScreen() {
                   <Pressable
                     onPress={() => void takePicture()}
                     disabled={!cameraReady || capturing}
+                    accessibilityRole="button"
+                    accessibilityState={{
+                      disabled: !cameraReady || capturing,
+                      busy: capturing,
+                    }}
                     accessibilityLabel="Tomar foto"
                     style={({ pressed }) => [
                       styles.shutterOuter,
@@ -669,6 +687,8 @@ export default function CheckinScreen() {
                   icon="refresh-outline"
                   variant="secondary"
                   onPress={() => {
+                    deleteTempCacheFile(watermarkedPhoto);
+                    deleteTempCacheFile(photo);
                     setPhoto(null);
                     setWatermarkedPhoto(null);
                     setPreviewLoaded(false);
