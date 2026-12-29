@@ -1,7 +1,7 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
-import { File } from 'expo-file-system';
-import { AppState } from 'react-native';
+import { File, Paths } from 'expo-file-system';
+import { AppState, Platform } from 'react-native';
 
 import type {
   Checkin,
@@ -56,6 +56,9 @@ export function getSupabase(): SupabaseClient {
       },
     });
 
+    if (AppState.currentState === 'active') {
+      client.auth.startAutoRefresh();
+    }
     AppState.addEventListener('change', (nextState) => {
       if (nextState === 'active') {
         client?.auth.startAutoRefresh();
@@ -239,7 +242,12 @@ export async function signInWithPassword(
   return profile;
 }
 
+const SIGNED_URL_TTL_SECONDS = 4 * 60 * 60;
+const SIGNED_URL_MIN_REMAINING_MS = 15 * 60_000;
+const signedUrlCache = new Map<string, { url: string; expiresAt: number }>();
+
 export async function signOutRemote(): Promise<void> {
+  signedUrlCache.clear();
   if (!isSupabaseConfigured) return;
   await getSupabase().auth.signOut();
 }
@@ -254,19 +262,44 @@ async function signPhotoPaths(paths: string[]): Promise<Record<string, string>> 
   );
   if (unique.length === 0) return {};
 
-  const supabase = getSupabase();
-  const { data, error } = await supabase.storage
-    .from(BUCKET)
-    .createSignedUrls(unique, 60 * 60);
+  const now = Date.now();
+  const map: Record<string, string> = {};
+  const missing: string[] = [];
 
-  if (error) {
-    console.warn('No se pudieron firmar las fotos:', error.message);
-    return {};
+  for (const path of unique) {
+    const cached = signedUrlCache.get(path);
+    if (cached && cached.expiresAt - now > SIGNED_URL_MIN_REMAINING_MS) {
+      map[path] = cached.url;
+    } else {
+      missing.push(path);
+    }
   }
 
-  const map: Record<string, string> = {};
-  for (const item of data ?? []) {
-    if (item.path && item.signedUrl) map[item.path] = item.signedUrl;
+  if (missing.length === 0) return map;
+
+  const supabase = getSupabase();
+  for (let start = 0; start < missing.length; start += 100) {
+    const slice = missing.slice(start, start + 100);
+    const { data, error } = await supabase.storage
+      .from(BUCKET)
+      .createSignedUrls(slice, SIGNED_URL_TTL_SECONDS);
+
+    if (error) {
+      console.warn('No se pudieron firmar las fotos:', error.message);
+      continue;
+    }
+
+    const expiresAt = Date.now() + SIGNED_URL_TTL_SECONDS * 1000;
+    for (const item of data ?? []) {
+      if (item.path && item.signedUrl) {
+        map[item.path] = item.signedUrl;
+        if (signedUrlCache.size >= 2500) {
+          const oldest = signedUrlCache.keys().next().value;
+          if (oldest !== undefined) signedUrlCache.delete(oldest);
+        }
+        signedUrlCache.set(item.path, { url: item.signedUrl, expiresAt });
+      }
+    }
   }
   return map;
 }
@@ -302,8 +335,11 @@ async function attachRequestInfo(checkins: Checkin[]): Promise<Checkin[]> {
       .from('verification_requests')
       .select('id, note, requested_by, due_at, created_at, completed_at')
       .in('id', requestIds.slice(start, start + 100));
-    if (error || !data) return checkins;
-    rows.push(...data);
+    if (error) {
+      console.warn('No se pudo cargar detalle de solicitudes:', error.message);
+      continue;
+    }
+    if (data) rows.push(...data);
   }
 
   const requesterIds = Array.from(
@@ -404,7 +440,20 @@ async function uploadPhoto(userId: string, uri: string): Promise<string> {
         contentType: 'image/jpeg',
         upsert: false,
       });
-      if (!error) return path;
+      if (!error) {
+        if (
+          Platform.OS !== 'web' &&
+          uri.includes(Paths.cache.uri) &&
+          !uri.includes('ronda-pending')
+        ) {
+          try {
+            if (file.exists) file.delete();
+          } catch {
+            // Ignorar si ya fue eliminado.
+          }
+        }
+        return path;
+      }
       lastError = new Error(`No se pudo subir la foto: ${error.message}`);
       const retryable =
         isTransientNetworkError(error.message) ||
@@ -612,28 +661,96 @@ export async function fetchAllRequests(): Promise<VerificationRequest[]> {
 export async function fetchTeam(): Promise<TeamMember[]> {
   const supabase = getSupabase();
 
-  const [profilesRes, checkinsRes, requestsRes, pushRes, trackingRes] = await Promise.all([
-    supabase.from('profiles').select('*').order('full_name'),
-    supabase
-      .from('checkins')
-      .select('*, profiles(full_name)')
-      .order('created_at', { ascending: false })
-      .limit(600),
-    supabase
-      .from('verification_requests')
-      .select('*')
-      .eq('status', 'pending'),
-    supabase.rpc('admin_push_status'),
-    supabase.from('tracking_status').select('*'),
-  ]);
+  const [profilesRes, requestsRes, pushRes, trackingRes, signalsRes] =
+    await Promise.all([
+      supabase.from('profiles').select('*').order('full_name'),
+      supabase
+        .from('verification_requests')
+        .select('employee_id')
+        .eq('status', 'pending'),
+      supabase.rpc('admin_push_status'),
+      supabase.from('tracking_status').select('*'),
+      supabase.rpc('admin_team_latest_signals'),
+    ]);
 
-  const firstError = profilesRes.error ?? checkinsRes.error ?? requestsRes.error;
+  const firstError = profilesRes.error ?? requestsRes.error;
   if (firstError) throw new Error(firstError.message);
   if (pushRes.error) {
     console.warn('No se pudo consultar el estado push:', pushRes.error.message);
   }
   if (trackingRes.error) {
     console.warn('No se pudo consultar el estado del rastreo:', trackingRes.error.message);
+  }
+
+  const lastPointByEmployee = new Map<
+    string,
+    {
+      latitude: number;
+      longitude: number;
+      accuracyM: number | null;
+      capturedAt: string;
+    }
+  >();
+  const lastCheckins = new Map<string, Checkin>();
+
+  if (!signalsRes.error && Array.isArray(signalsRes.data)) {
+    for (const row of signalsRes.data as Record<string, any>[]) {
+      const employeeId = String(row.employee_id ?? '');
+      if (!employeeId) continue;
+      if (
+        row.last_point_latitude !== null &&
+        row.last_point_latitude !== undefined &&
+        row.last_point_longitude !== null &&
+        row.last_point_longitude !== undefined &&
+        row.last_point_captured_at
+      ) {
+        lastPointByEmployee.set(employeeId, {
+          latitude: Number(row.last_point_latitude),
+          longitude: Number(row.last_point_longitude),
+          accuracyM:
+            row.last_point_accuracy_m === null || row.last_point_accuracy_m === undefined
+              ? null
+              : Number(row.last_point_accuracy_m),
+          capturedAt: String(row.last_point_captured_at),
+        });
+      }
+      if (row.last_checkin_json && typeof row.last_checkin_json === 'object') {
+        lastCheckins.set(employeeId, mapCheckin(row.last_checkin_json));
+      }
+    }
+  } else {
+    // Respaldo por compatibilidad si aún no se ha aplicado el último schema.sql.
+    const [checkinsRes, pointsRes] = await Promise.all([
+      supabase
+        .from('checkins')
+        .select('*, profiles(full_name)')
+        .order('created_at', { ascending: false })
+        .limit(600),
+      supabase
+        .from('location_points')
+        .select('employee_id, latitude, longitude, accuracy_m, captured_at')
+        .order('captured_at', { ascending: false })
+        .limit(1600),
+    ]);
+    for (const row of (pointsRes.data ?? []) as any[]) {
+      const employeeId = String(row.employee_id ?? '');
+      if (!employeeId || lastPointByEmployee.has(employeeId)) continue;
+      lastPointByEmployee.set(employeeId, {
+        latitude: Number(row.latitude),
+        longitude: Number(row.longitude),
+        accuracyM:
+          row.accuracy_m === null || row.accuracy_m === undefined
+            ? null
+            : Number(row.accuracy_m),
+        capturedAt: String(row.captured_at),
+      });
+    }
+    for (const row of checkinsRes.data ?? []) {
+      const checkin = mapCheckin(row);
+      if (!lastCheckins.has(checkin.employeeId)) {
+        lastCheckins.set(checkin.employeeId, checkin);
+      }
+    }
   }
 
   const trackingByEmployee = new Map<string, TrackingStatus>();
@@ -648,14 +765,6 @@ export async function fetchTeam(): Promise<TeamMember[]> {
       devices: Number(row.active_devices ?? 0),
       last: typeof row.last_registered_at === 'string' ? row.last_registered_at : null,
     });
-  }
-
-  const lastCheckins = new Map<string, Checkin>();
-  for (const row of checkinsRes.data ?? []) {
-    const checkin = mapCheckin(row);
-    if (!lastCheckins.has(checkin.employeeId)) {
-      lastCheckins.set(checkin.employeeId, checkin);
-    }
   }
 
   const withPhotos = await attachPhotoUrls(Array.from(lastCheckins.values()));
@@ -678,6 +787,7 @@ export async function fetchTeam(): Promise<TeamMember[]> {
     .map((profile) => ({
       profile,
       lastCheckin: lastCheckins.get(profile.id) ?? null,
+      lastPoint: lastPointByEmployee.get(profile.id) ?? null,
       pendingRequests: pendingByEmployee.get(profile.id) ?? 0,
       pushDevices: pushByEmployee.get(profile.id)?.devices ?? 0,
       pushLastRegisteredAt: pushByEmployee.get(profile.id)?.last ?? null,
@@ -732,6 +842,7 @@ export async function upsertTrackingStatusRemote(input: {
   platform?: string | null;
   appVersion?: string | null;
 }): Promise<void> {
+  const timezone = currentTimezone();
   const { error } = await getSupabase()
     .from('tracking_status')
     .upsert(
@@ -745,6 +856,7 @@ export async function upsertTrackingStatusRemote(input: {
         message: input.message ?? null,
         platform: input.platform ?? null,
         app_version: input.appVersion ?? null,
+        timezone,
         updated_at: new Date().toISOString(),
       },
       { onConflict: 'user_id' },
@@ -752,21 +864,47 @@ export async function upsertTrackingStatusRemote(input: {
   if (error) throw new Error(error.message);
 }
 
-/** Puntos de recorrido de todo el equipo en un rango [fromIso, toIso). */
+/** Zona horaria IANA del dispositivo (p. ej. America/Bogota). */
+export function currentTimezone(): string {
+  try {
+    const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    return typeof zone === 'string' && zone.trim() ? zone.trim() : 'America/Bogota';
+  } catch {
+    return 'America/Bogota';
+  }
+}
+
+/** Guarda la zona horaria del usuario para recordatorios y alertas push. */
+export async function setUserTimezoneRemote(timezone?: string): Promise<void> {
+  const zone = timezone?.trim() || currentTimezone();
+  const { error } = await getSupabase().rpc('set_user_timezone', {
+    p_timezone: zone,
+  });
+  if (error) throw new Error(error.message);
+}
+
+/** Puntos de recorrido de todo el equipo en un rango [fromIso, toIso), con carga incremental opcional. */
 export async function fetchRoutePointsRange(
   fromIso: string,
   toIso: string,
+  options?: { afterCreatedIso?: string },
 ): Promise<LocationPoint[]> {
   const supabase = getSupabase();
   const PAGE = 1000;
   const MAX_ROWS = 60_000;
   const rows: any[] = [];
   for (let from = 0; ; from += PAGE) {
-    const { data, error } = await supabase
+    let query = supabase
       .from('location_points')
-      .select('*')
+      .select(
+        'id, employee_id, latitude, longitude, accuracy_m, captured_at, source, checkin_id, created_at',
+      )
       .gte('captured_at', fromIso)
-      .lt('captured_at', toIso)
+      .lt('captured_at', toIso);
+    if (options?.afterCreatedIso) {
+      query = query.gt('created_at', options.afterCreatedIso);
+    }
+    const { data, error } = await query
       .order('captured_at', { ascending: true })
       .order('id', { ascending: true })
       .range(from, from + PAGE - 1);
@@ -1022,13 +1160,24 @@ async function removeUserPhotos(userId: string): Promise<void> {
   }
 }
 
-/** Elimina la cuenta, sus fotos y (por cascada) su historial. */
+/** Elimina la cuenta (validando primero en Postgres) y después limpia sus fotos de Storage. */
 export async function deleteUserRemote(userId: string): Promise<void> {
-  await removeUserPhotos(userId);
   const { error } = await getSupabase().rpc('admin_delete_user', {
     p_user_id: userId,
   });
   if (error) throw new Error(translateCreateUserError(error));
+
+  for (const key of Array.from(signedUrlCache.keys())) {
+    if (key.startsWith(`${userId}/`)) signedUrlCache.delete(key);
+  }
+  try {
+    await removeUserPhotos(userId);
+  } catch (storageError) {
+    console.warn(
+      'La cuenta se eliminó pero quedaron archivos por limpiar en Storage:',
+      storageError,
+    );
+  }
 }
 
 /** Borra un envío (registro + foto). Solo lo permite la RLS a supervisores. */
@@ -1041,6 +1190,7 @@ export async function deleteCheckinRemote(checkin: Checkin): Promise<void> {
   if (error) throw new Error(error.message);
 
   if (checkin.photoPath && !/^https?:\/\//i.test(checkin.photoPath)) {
+    signedUrlCache.delete(checkin.photoPath);
     const { error: storageError } = await supabase.storage
       .from(BUCKET)
       .remove([checkin.photoPath]);

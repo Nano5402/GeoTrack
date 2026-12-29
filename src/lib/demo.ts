@@ -16,6 +16,8 @@ import type {
   VerificationRequest,
 } from './types';
 import {
+  DAILY_ROUTE_END_MINUTE,
+  DAILY_ROUTE_START_MINUTE,
   localDateKey,
   shiftLocalDay,
   startOfLocalDay,
@@ -370,17 +372,39 @@ export async function demoTeam(): Promise<TeamMember[]> {
   const employees = (current.users ?? []).filter((user) => user.role === 'employee');
   const statuses = await demoTrackingStatuses();
   const statusById = new Map(statuses.map((status) => [status.userId, status]));
+  const recentPoints = await demoFetchLocationPoints(
+    startOfLocalDay(shiftLocalDay(new Date(), -3)).toISOString(),
+    new Date(Date.now() + 60_000).toISOString(),
+  );
+  const lastPointByEmployee = new Map<string, LocationPoint>();
+  for (const point of recentPoints) {
+    const previous = lastPointByEmployee.get(point.employeeId);
+    if (!previous || previous.capturedAt < point.capturedAt) {
+      lastPointByEmployee.set(point.employeeId, point);
+    }
+  }
 
   return employees
     .map((profile) => {
       const lastCheckin =
         current.checkins.find((checkin) => checkin.employeeId === profile.id) ?? null;
+      const lastPoint = lastPointByEmployee.get(profile.id) ?? null;
+      const active = statusById.get(profile.id)?.active ?? false;
       return {
         profile,
         lastCheckin,
+        lastPoint: lastPoint
+          ? {
+              latitude: lastPoint.latitude,
+              longitude: lastPoint.longitude,
+              accuracyM: lastPoint.accuracyM,
+              capturedAt: lastPoint.capturedAt,
+            }
+          : null,
         pendingRequests: current.requests.filter(
           (request) => request.employeeId === profile.id && request.status === 'pending',
         ).length,
+        pushDevices: active || profile.id === 'demo-ana' ? 1 : 0,
         trackingStatus: statusById.get(profile.id) ?? null,
       };
     })
@@ -473,17 +497,17 @@ function demoRouteCoordinate(
   minuteOfDay: number,
 ): { latitude: number; longitude: number } {
   // Simula tramos urbanos con paradas reales en sitios en vez de ondas continuas:
-  // 7:05–8:20 en sede inicial, luego trayecto por ejes norte-sur / este-oeste
-  // con estancias largas en cada parada.
+  // 7:30–8:20 en sede inicial, luego trayecto por ejes norte-sur / este-oeste
+  // con estancias largas en cada parada hasta el cierre a las 4:45 p. m.
   const dirLat = employeeIndex % 2 === 0 ? 1 : -1;
   const dirLng = employeeIndex < 2 ? 1 : -1;
   const dayShift = ((dayIndex % 3) - 1) * 0.0008;
   const waypoints = [
-    { start: 425, end: 500, dLat: 0, dLng: 0 },
+    { start: 450, end: 500, dLat: 0, dLng: 0 },
     { start: 530, end: 640, dLat: 0.0048 * dirLat, dLng: 0.0004 * dirLng },
     { start: 670, end: 810, dLat: 0.0048 * dirLat, dLng: 0.0056 * dirLng },
     { start: 845, end: 960, dLat: 0.0092 * dirLat, dLng: 0.0056 * dirLng },
-    { start: 995, end: 1030, dLat: 0.0092 * dirLat, dLng: 0.0098 * dirLng },
+    { start: 985, end: 1005, dLat: 0.0092 * dirLat, dLng: 0.0098 * dirLng },
   ];
 
   let dLat = waypoints[waypoints.length - 1].dLat;
@@ -521,7 +545,8 @@ function demoRouteCoordinate(
 
 /**
  * Recorridos sintéticos para explorar el panel sin Supabase: cada trabajador
- * tiene su propia ruta de ~7:05 a 17:00 cada día, más sus envíos con foto.
+ * tiene su propia ruta de 7:30 a. m. a 4:45 p. m. cada día, más sus envíos con
+ * foto.
  */
 export async function demoFetchLocationPoints(
   fromIso: string,
@@ -556,9 +581,15 @@ export async function demoFetchLocationPoints(
       };
       const currentMinutes = new Date(now).getHours() * 60 + new Date(now).getMinutes();
       const isToday = key === localDateKey(new Date(now));
-      const endMinute = isToday ? Math.min(1020, currentMinutes) : 1020;
+      const endMinute = isToday
+        ? Math.min(DAILY_ROUTE_END_MINUTE, currentMinutes)
+        : DAILY_ROUTE_END_MINUTE;
 
-      for (let minute = 425; minute <= endMinute; minute += 5) {
+      for (
+        let minute = DAILY_ROUTE_START_MINUTE;
+        minute <= endMinute;
+        minute += 5
+      ) {
         const capturedMs = localMidnight + minute * 60_000;
         if (capturedMs < fromMs || capturedMs >= toMs) continue;
         if (capturedMs > now + 60_000) continue;
